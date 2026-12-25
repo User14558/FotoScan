@@ -122,6 +122,17 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     Ok(parse_devices(&String::from_utf8_lossy(&bytes)))
 }
 
+// scanimage prefixes automatically selectable options with "auto|".
+// Its word-list renderer may add another separator: "auto||75|150|...".
+// Strip only this known prefix, never discard arbitrary unknown list values.
+fn manual_constraint(spec:&str)->&str{
+    let spec=spec.trim();
+    if let Some(rest)=spec.strip_prefix("auto|"){
+        let rest=rest.trim_start();
+        rest.strip_prefix('|').unwrap_or(rest).trim()
+    }else{spec}
+}
+
 // SANE advertises the resolution constraint for the selected device and mode.
 // scanimage --help reports either a word list, a range, or a single value.
 fn parse_resolutions(text:&str,preferred:u32)->Vec<u32>{
@@ -137,7 +148,7 @@ fn parse_resolutions(text:&str,preferred:u32)->Vec<u32>{
         let Some(rest)=line.strip_prefix("--resolution") else{continue;};
         if !rest.starts_with(char::is_whitespace){continue;}
         if rest.contains("[inactive]"){continue;}
-        let spec=rest.split(['[','(']).next().unwrap_or("").trim();
+        let spec=manual_constraint(rest.split(['[','(']).next().unwrap_or(""));
         let mut values=Vec::new();
         if let Some((lo,hi))=spec.split_once(".."){
             let (Some(lo),Some(hi))=(number(lo),number(hi))else{continue;};
@@ -241,7 +252,7 @@ pub(crate) fn parse_geometry(help:&str)->Option<Geometry>{
         for line in help.lines(){
             let Some(rest)=line.trim_start().strip_prefix(option)else{continue;};
             if !rest.starts_with(char::is_whitespace)||rest.contains("[inactive]"){continue;}
-            let spec=rest.split(['[','(']).next()?.trim();
+            let spec=manual_constraint(rest.split(['[','(']).next()?);
             let (spec,unit)=if let Some(s)=spec.strip_suffix("mm"){(s,GeometryUnit::Mm)}
                 else if let Some(s)=spec.strip_suffix("pel").or_else(||spec.strip_suffix("px")).or_else(||spec.strip_suffix("pixel")){(s,GeometryUnit::Pixels)}
                 else{continue;};
@@ -273,6 +284,18 @@ pub struct Capabilities{
     pub geometry:Option<Geometry>,
 }
 
+// A network backend can emit HTML or non-UTF-8 diagnostics ahead of the
+// actual option list. Keep the whole bounded response and decode lossily
+// rather than losing all ASCII option lines on the first invalid byte.
+fn read_option_text(file:&mut File)->Result<String,String>{
+    const LIMIT:usize=8*1024*1024;
+    file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    let mut bytes=Vec::new();
+    file.take((LIMIT+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len()>LIMIT{return Err("Scanner-Eigenschaften enthalten ungewöhnlich viele Daten.".into());}
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn help_options(device:&str,dpi:Option<u32>,cancel:&AtomicBool)->Result<String,String>{
     let mut out=tempfile::tempfile().map_err(|e|e.to_string())?;
     let mut err=tempfile::tempfile().map_err(|e|e.to_string())?;
@@ -286,14 +309,20 @@ fn help_options(device:&str,dpi:Option<u32>,cancel:&AtomicBool)->Result<String,S
         .spawn().map_err(|e|format!("Scanner-Eigenschaften konnten nicht abgefragt werden: {e}"))?;
     let status=wait(&mut child,cancel,Duration::from_secs(60),||{})?;
     if !status.success(){return Err(format!("Scanner-Eigenschaften konnten nicht abgefragt werden: {}",read_text(&mut err).trim()));}
-    let mut help=read_text(&mut out);help.push('\n');help.push_str(&read_text(&mut err));
+    let mut help=read_option_text(&mut out)?;help.push('\n');help.push_str(&read_option_text(&mut err)?);
     Ok(help)
 }
 
 pub fn capabilities(device:&str,preferred:u32,cancel:&AtomicBool)->Result<Capabilities,String>{
     let help=help_options(device,None,cancel)?;
     let resolutions=parse_resolutions(&help,preferred);
-    if resolutions.is_empty(){return Err("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen. Bitte Scanner erneut suchen.".into());}
+    if resolutions.is_empty(){
+        let reported=help.lines().map(str::trim).find(|line|{
+            line.strip_prefix("--resolution").is_some_and(|rest|rest.starts_with(char::is_whitespace))
+        }).map(|line|line.chars().take(240).collect::<String>());
+        let detail=reported.map(|line|format!(" Gemeldete Option: {line}")).unwrap_or_else(||" Keine --resolution-Option gemeldet.".into());
+        return Err(format!("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen.{detail} Bitte Scanner erneut suchen."));
+    }
     Ok(Capabilities{resolutions,geometry:parse_geometry(&help)})
 }
 
@@ -389,6 +418,30 @@ mod tests {
         assert!(parse_resolutions("  --resolution 75|bad|600dpi [300]",600).is_empty());
         assert!(parse_resolutions("  --resolution 300dpi [inactive]",600).is_empty());
         assert!(parse_resolutions("  --x-resolution 300dpi [300]",600).is_empty());
+    }
+    #[test]
+    fn pixma_auto_prefix_is_supported_in_resolution_and_geometry(){
+        // Real scanimage syntax for SANE_CAP_AUTOMATIC+word-list options.
+        let help="  Scan mode:\n    --resolution auto||75|150|300|600|1200|2400|4800dpi [75]\n    --mode auto|Color|Gray|Lineart [Color]\n  Geometry:\n    -l auto|0..216.069mm [0]\n    -t auto|0..297.01mm [0]\n    -x auto|0..216.069mm [216.069]\n    -y auto|0..297.01mm [297.01]";
+        let resolutions=parse_resolutions(help,600);
+        assert_eq!(resolutions,vec![75,150,300,600,1200,2400,4800]);
+        let g=parse_geometry(help).unwrap();
+        assert_eq!(g.size(ScanArea::Full),(216.069,297.01));
+        let (w,h)=g.size(ScanArea::Quarter);
+        assert!((w-108.0345).abs()<0.00001);
+        assert!((h-148.505).abs()<0.00001);
+        assert_eq!(parse_resolutions(" --resolution auto|75|150|300dpi [75]",600),vec![75,150,300]);
+        assert_eq!(parse_resolutions(" --resolution auto|150..600dpi (in steps of 150) [300]",600),vec![150,300,600]);
+        assert!(parse_resolutions(" --resolution auto||75|bad|600dpi [75]",600).is_empty());
+        assert!(parse_resolutions(" --resolution auto||75|150dpi [inactive]",600).is_empty());
+    }
+    #[test]
+    fn option_read_preserves_ascii_after_invalid_utf8(){
+        use std::io::Write;
+        let mut file=tempfile::tempfile().unwrap();
+        file.write_all(b"\xff<html>unrelated</html>\n  --resolution auto||75|150|300dpi [75]\n").unwrap();
+        let help=read_option_text(&mut file).unwrap();
+        assert_eq!(parse_resolutions(&help,600),vec![75,150,300]);
     }
     #[test]
     fn scan_area_uses_maximum_not_default_dimensions(){

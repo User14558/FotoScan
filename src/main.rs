@@ -134,6 +134,60 @@ struct Ui {
     devices:RefCell<Vec<scanner::Device>>,
 }
 fn button(text:&str)->gtk::Button {gtk::Button::with_label(text)}
+// Keep the native spin button and its keyboard/hold-to-repeat behaviour,
+// but use matched, theme-coloured strokes instead of mismatched theme icons.
+fn spin_buttons(spin:&gtk::SpinButton)->Vec<(gtk::Button,bool)> {
+    let mut result=Vec::new();
+    let mut child=spin.first_child();
+    while let Some(widget)=child {
+        child=widget.next_sibling();
+        if let Ok(button)=widget.downcast::<gtk::Button>() {
+            let plus=if button.has_css_class("up") || button.has_css_class("fotoscan-spin-plus"){Some(true)}
+                else if button.has_css_class("down") || button.has_css_class("fotoscan-spin-minus"){Some(false)}
+                else{match button.icon_name().as_deref(){
+                    Some("list-add-symbolic")=>Some(true),
+                    Some("list-remove-symbolic")=>Some(false),
+                    _=>None,
+                }};
+            if let Some(plus)=plus{result.push((button,plus));}
+        }
+    }
+    result
+}
+fn update_spin_buttons(spin:&gtk::SpinButton) {
+    let a=spin.adjustment();
+    let value=a.value();
+    for (button,plus) in spin_buttons(spin) {
+        button.set_sensitive(if plus{value<a.upper()-1e-8}else{value>a.lower()+1e-8});
+    }
+}
+fn style_spin_buttons(spin:&gtk::SpinButton) {
+    spin.set_wrap(false);
+    for (button,plus) in spin_buttons(spin) {
+        button.add_css_class(if plus{"fotoscan-spin-plus"}else{"fotoscan-spin-minus"});
+        let icon=gtk::DrawingArea::new();
+        icon.set_content_width(16);icon.set_content_height(16);icon.set_can_target(false);
+        icon.set_draw_func(move|area,cr,w,h|{
+            let color=area.style_context().color();
+            let alpha=color.alpha() as f64 * if area.is_sensitive(){1.0}else{0.45};
+            cr.set_source_rgba(color.red() as f64,color.green() as f64,color.blue() as f64,alpha);
+            cr.set_line_width(1.5);
+            let x=w as f64/2.;let y=h as f64/2.;
+            cr.move_to(x-5.,y);cr.line_to(x+5.,y);
+            if plus{cr.move_to(x,y-5.);cr.line_to(x,y+5.);}
+            let _=cr.stroke();
+        });
+        icon.connect_state_flags_changed(|icon,_|icon.queue_draw());
+        button.set_child(Some(&icon));
+        button.add_css_class("image-button");
+    }
+    spin.connect_value_changed(update_spin_buttons);
+    let weak=spin.downgrade();
+    spin.adjustment().connect_changed(move|_|{
+        if let Some(spin)=weak.upgrade(){update_spin_buttons(&spin);}
+    });
+    update_spin_buttons(spin);
+}
 fn label(text:&str)->gtk::Label {
     let l=gtk::Label::new(Some(text));l.set_xalign(0.0);l
 }
@@ -164,7 +218,7 @@ impl Ui {
         let saved_date=canonical_date(export::parse_date(&cfg.date).unwrap_or(None));
         let preferred_output_dpi=if export::valid_dpi(cfg.output_dpi){cfg.output_dpi}else{600};
         let configured_scan_dpi=if export::valid_dpi(cfg.dpi){cfg.dpi}else{600};
-        let trim_mm=if cfg.additional_margin_mm.is_finite(){cfg.additional_margin_mm.clamp(0.,photos::MAX_EXTRA_MARGIN_MM)}else{0.};
+        let trim_mm=if cfg.additional_margin_mm.is_finite(){(cfg.additional_margin_mm.clamp(0.,photos::MAX_EXTRA_MARGIN_MM)*10.).round()/10.}else{0.};
         let trim_px=if cfg.additional_margin_px.is_finite(){cfg.additional_margin_px.clamp(0.,photos::MAX_EXTRA_MARGIN_PX)}else{0.};
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
@@ -207,7 +261,7 @@ impl Ui {
         delete.set_hexpand(true);clear.set_hexpand(true);
         controls.append(&delete);controls.append(&clear);sidebar.append(&controls);
         let angle=gtk::SpinButton::with_range(-90.,90.,0.01);angle.set_digits(2);
-        angle.set_width_chars(6);angle.set_max_width_chars(6);
+        angle.set_width_chars(6);angle.set_max_width_chars(6);style_spin_buttons(&angle);
         angle.set_tooltip_text(Some("Neigung des ausgewählten Bereichs in Grad"));
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
         let rotate_left=button("↶");let rotate_right=button("↷");
@@ -217,9 +271,9 @@ impl Ui {
         turns.append(&label("Drehung"));turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
         let trim_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
         let trim_label=label("Zusätzlicher Rand (mm)");trim_label.set_width_chars(17);
-        let trim=gtk::SpinButton::with_range(0.,photos::MAX_EXTRA_MARGIN_MM,0.05);
-        trim.set_digits(2);trim.set_increments(0.05,0.5);trim.set_numeric(true);
-        trim.set_width_chars(6);trim.set_value(trim_mm);trim.set_hexpand(true);
+        let trim=gtk::SpinButton::with_range(0.,photos::MAX_EXTRA_MARGIN_MM,0.1);
+        trim.set_digits(1);trim.set_increments(0.1,0.5);trim.set_numeric(true);trim.set_snap_to_ticks(true);
+        trim.set_width_chars(6);trim.set_value(trim_mm);trim.set_hexpand(true);style_spin_buttons(&trim);
         trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         trim_row.append(&trim_label);trim_row.append(&trim);sidebar.append(&trim_row);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -435,8 +489,8 @@ impl Ui {
             self.trim.set_tooltip_text(Some("Ohne bekannte Scanauflösung wird vorhandener Rand in Originalpixeln ergänzt (0 = unverändert)."));
         }else{
             self.trim_label.set_text("Zusätzlicher Rand (mm)");
-            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_MM);self.trim.set_increments(0.05,0.5);
-            self.trim.set_digits(2);self.trim.set_value(mm);
+            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_MM);self.trim.set_increments(0.1,0.5);
+            self.trim.set_digits(1);self.trim.set_value(mm);
             self.trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         }
     }
@@ -609,7 +663,7 @@ impl Ui {
                 let _=tx.send(Message::Progress(i as f64/total as f64));
                 let _=tx.send(Message::Status(format!("Gespeichert: {}",p.display())));
             });
-            let m=match res {Ok(n)=>Message::Done(format!("{n} Fotos gespeichert: {}",options.folder.display())),Err(e)=>Message::Error(e)};
+            let m=match res {Ok(n)=>Message::Done(format!("{n} Foto(s) gespeichert: {}",options.folder.display())),Err(e)=>Message::Error(e)};
             let _=tx.send(m);
         });
     }
@@ -736,10 +790,10 @@ impl Ui {
                 let corners=r.with_trim(trim,img.width(),img.height()).corners();let selected=v.selected==Some(i);
                 let (red,green,blue)=if selected{(1.,0.82,0.16)}else{(0.17,0.85,0.42)};
                 cr.set_line_width(if selected{3./s}else{2./s});
-                cr.set_source_rgba(red,green,blue,0.10);
+                cr.set_source_rgb(red,green,blue);
                 cr.move_to(corners[0].0 as f64,corners[0].1 as f64);
                 for &(x,y) in &corners[1..]{cr.line_to(x as f64,y as f64);}
-                cr.close_path();let _=cr.fill_preserve();cr.set_source_rgb(red,green,blue);let _=cr.stroke();
+                cr.close_path();let _=cr.stroke();
                 let (x,y)=corners[0];cr.rectangle(x as f64,y as f64,55./s,23./s);
                 cr.set_source_rgb(red,green,blue);let _=cr.fill();
                 cr.set_source_rgb(0.08,0.10,0.09);cr.set_font_size(13./s);
@@ -950,17 +1004,60 @@ mod ui_tests {
         assert!((ui.trim_for_dpi(Some(600))-0.5*600./25.4).abs()<0.0001);
         assert_eq!(ui.trim.adjustment().lower(),0.);
         assert_eq!(ui.trim.adjustment().upper(),5.);
-        ui.trim.set_value(0.35);
-        assert!((ui.trim_for_dpi(Some(600))-0.15*600./25.4).abs()<0.0001);
+        assert_eq!(ui.trim.digits(),1);
+        assert!((ui.trim.adjustment().step_increment()-0.1).abs()<0.0001);
+        let angle_buttons=spin_buttons(&ui.angle);
+        assert_eq!(angle_buttons.len(),2);
+        ui.angle.set_sensitive(true);
+        ui.angle.set_value(-90.);
+        for (button,plus) in &angle_buttons{assert_eq!(button.is_sensitive(),*plus);}
+        ui.angle.set_value(90.);
+        for (button,plus) in &angle_buttons{assert_eq!(button.is_sensitive(),!*plus);}
+        ui.angle.set_value(0.);
+        for (button,_) in &angle_buttons{assert!(button.is_sensitive());}
+        ui.angle.set_sensitive(false);
+        let buttons=spin_buttons(&ui.trim);
+        assert_eq!(buttons.len(),2);
+        for (button,plus) in &buttons{
+            assert!(button.child().unwrap().is::<gtk::DrawingArea>());
+            assert_eq!(button.is_sensitive(),*plus);
+        }
+        ui.trim.set_value(5.);
+        for (button,plus) in &buttons{assert_eq!(button.is_sensitive(),!*plus);}
+        ui.trim.set_value(0.4);
+        for (button,_) in &buttons{assert!(button.is_sensitive());}
+        assert!((ui.trim_for_dpi(Some(600))-0.1*600./25.4).abs()<0.0001);
+        // Neither the selected nor the unselected outline may tint the photo.
+        {
+            let mut view=ui.view.borrow_mut();
+            view.preview=Some(preview_surface(view.image.as_ref().unwrap()).unwrap());
+            view.regions=vec![Region::from_rect(2.,2.,30.,30.)];
+        }
+        for selected in [None,Some(0)] {
+            ui.view.borrow_mut().selected=selected;
+            let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
+            let cr=cairo::Context::new(&target).unwrap();
+            ui.draw(&cr,200,200);
+            drop(cr);
+            let offset=100*target.stride() as usize+100*4;
+            let data=target.data().unwrap();
+            assert_eq!(u32::from_ne_bytes(data[offset..offset+4].try_into().unwrap()) & 0x00ffffff,0);
+        }
+        {
+            let mut view=ui.view.borrow_mut();
+            view.preview=None;view.regions.clear();view.selected=None;
+        }
         ui.view.borrow_mut().dpi=None;ui.controls();
         assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (px)");
         assert_eq!(ui.trim.value(),0.);
+        assert_eq!(ui.trim.digits(),0);
+        assert_eq!(ui.trim.adjustment().step_increment(),1.);
         ui.trim.set_value(-4.);
         assert_eq!(ui.trim_for_dpi(None),0.);
         ui.trim.set_value(4.);
         assert_eq!(ui.trim_for_dpi(None),-4.);
         ui.view.borrow_mut().dpi=Some(600);ui.controls();
-        assert!((ui.trim.value()-0.35).abs()<0.0001);
+        assert!((ui.trim.value()-0.4).abs()<0.0001);
         ui.view.borrow_mut().dpi=None;ui.controls();
         assert_eq!(ui.trim.value(),4.);
         assert_eq!(ui.output_dpi(),None);

@@ -18,6 +18,7 @@ use std::{
 
 enum Message {
     Devices(Vec<scanner::Device>),
+    Resolutions(String,Result<Vec<u32>,String>),
     Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
     Regions(Vec<Region>),
     Status(String),
@@ -110,6 +111,8 @@ struct Ui {
     changing_storage_resolution:Cell<bool>,
     storage_limit:Cell<Option<u32>>,
     preferred_output_dpi:Cell<u32>,
+    preferred_scan_dpi:Cell<u32>,
+    changing_scan_resolution:Cell<bool>,
     saved_date:RefCell<String>,
     cancel:Arc<AtomicBool>,
     tx:mpsc::Sender<Message>,
@@ -145,8 +148,8 @@ impl Ui {
     }
     fn with_settings(app:&gtk::Application,cfg:Settings)->(Rc<Self>,mpsc::Receiver<Message>) {
         let saved_date=canonical_date(export::parse_date(&cfg.date).unwrap_or(None));
-        let preferred_output_dpi=if export::DPI_VALUES.contains(&cfg.output_dpi){cfg.output_dpi}else{600};
-        let configured_scan_dpi=if export::DPI_VALUES.contains(&cfg.dpi){cfg.dpi}else{600};
+        let preferred_output_dpi=if export::valid_dpi(cfg.output_dpi){cfg.output_dpi}else{600};
+        let configured_scan_dpi=if export::valid_dpi(cfg.dpi){cfg.dpi}else{600};
         let trim_mm=if cfg.trim_mm.is_finite(){cfg.trim_mm.clamp(-3.,3.)}else{0.20};
         let trim_px=if cfg.trim_px.is_finite(){cfg.trim_px.clamp(-150.,150.)}else{0.};
         let window=gtk::ApplicationWindow::builder().application(app)
@@ -157,8 +160,8 @@ impl Ui {
         let top=gtk::Box::new(gtk::Orientation::Horizontal,8);
         let device=gtk::ComboBoxText::new();device.set_hexpand(true);
         let refresh=button("Scanner suchen");
-        let resolution=combo(&[("150","150 dpi"),("300","300 dpi"),("600","600 dpi"),("1200","1200 dpi")],&configured_scan_dpi.to_string());
-        resolution.set_tooltip_text(Some("Scanauflösung – Auflösung für die Erkennung und Bilderfassung"));
+        let resolution=gtk::ComboBoxText::new();
+        resolution.set_tooltip_text(Some("Vom gewählten Scanner gemeldete Farbscan-Auflösungen. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let open=button("Bild öffnen");
         let cancel_button=button("Abbrechen");
@@ -241,14 +244,37 @@ impl Ui {
             rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
             changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_trim_mm:Cell::new(trim_mm),saved_trim_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
-            preferred_output_dpi:Cell::new(preferred_output_dpi),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
+            preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
         });
         (ui,rx)
     }
-    fn dpi(&self)->u32 {
-        self.resolution.active_id().and_then(|s|s.parse().ok()).unwrap_or(600)
+    fn scan_dpi(&self)->Option<u32> {
+        self.resolution.active_id().and_then(|s|s.parse().ok())
+    }
+    fn apply_scan_resolutions(&self,values:&[u32]) {
+        self.changing_scan_resolution.set(true);
+        self.resolution.remove_all();
+        for &dpi in values {self.resolution.append(Some(&dpi.to_string()),&format!("{dpi} dpi"));}
+        if let Some(selected)=values.iter().rev().find(|&&n|n<=self.preferred_scan_dpi.get()).or_else(||values.first()){
+            self.resolution.set_active_id(Some(&selected.to_string()));
+        }
+        self.changing_scan_resolution.set(false);
+    }
+    fn request_resolutions(&self) {
+        let Some(id)=self.device.active_id().map(|s|s.to_string())else{
+            self.apply_scan_resolutions(&[]);self.controls();return;
+        };
+        self.saved_device.replace(id.clone());
+        self.begin("Scanauflösungen werden abgefragt …");
+        self.apply_scan_resolutions(&[]);
+        self.controls();
+        let (tx,cancel,preferred)=(self.tx.clone(),self.cancel.clone(),self.preferred_scan_dpi.get());
+        std::thread::spawn(move||{
+            let result=scanner::resolutions(&id,preferred,&cancel);
+            let _=tx.send(Message::Resolutions(id,result));
+        });
     }
     fn format(&self)->String {
         self.format.active_id().map(|s|s.to_string()).unwrap_or_else(||"jpg".into())
@@ -259,7 +285,7 @@ impl Ui {
     fn settings(&self)->Settings {
         let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
-            dpi:self.dpi(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
+            dpi:self.preferred_scan_dpi.get(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
             prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),trim_mm,trim_px}
     }
     fn save_settings(&self) {
@@ -272,18 +298,19 @@ impl Ui {
         let limit={
             let v=self.view.borrow();
             // The input selector describes the next scan, not this image.
-            if v.image.is_some(){v.dpi}else{Some(self.dpi())}
+            if v.image.is_some(){v.dpi}else{self.scan_dpi()}
         };
         if self.storage_limit.get()==limit && self.storage_resolution.active_id().is_some(){return;}
         self.storage_limit.set(limit);
         self.changing_storage_resolution.set(true);
         self.storage_resolution.remove_all();
         if let Some(max)=limit {
-            for dpi in export::DPI_VALUES.into_iter().filter(|&dpi|dpi<=max) {
+            let choices=export::output_choices(max,self.preferred_output_dpi.get());
+            for dpi in &choices {
                 self.storage_resolution.append(Some(&dpi.to_string()),&format!("{dpi} dpi"));
             }
-            let selected=self.preferred_output_dpi.get().min(max);
-            if !self.storage_resolution.set_active_id(Some(&selected.to_string())){self.storage_resolution.set_active(Some(0));}
+            let selected=choices.iter().rev().find(|&&n|n<=self.preferred_output_dpi.get()).or_else(||choices.first());
+            if let Some(selected)=selected{self.storage_resolution.set_active_id(Some(&selected.to_string()));}
         }else{
             self.storage_resolution.append(Some("original"),"Originalgröße");
             self.storage_resolution.set_active(Some(0));
@@ -350,8 +377,8 @@ impl Ui {
             let view=self.view.borrow();
             (view.image.is_some(),view.regions.len(),view.selected.and_then(|i|view.regions.get(i).cloned()))
         };
-        self.refresh.set_sensitive(!busy);self.device.set_sensitive(!busy);self.resolution.set_sensitive(!busy);
-        self.scan.set_sensitive(!busy&&self.device.active_id().is_some());self.open.set_sensitive(!busy);
+        self.refresh.set_sensitive(!busy);self.device.set_sensitive(!busy);self.resolution.set_sensitive(!busy&&self.scan_dpi().is_some());
+        self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some());self.open.set_sensitive(!busy);
         self.cancel_button.set_sensitive(busy);
         self.detect.set_sensitive(!busy&&img);self.whole.set_sensitive(!busy&&img);self.clear.set_sensitive(!busy&&n>0);
         self.delete.set_sensitive(!busy&&selected.is_some());self.rotate_left.set_sensitive(!busy&&selected.is_some());
@@ -391,7 +418,7 @@ impl Ui {
         if self.busy.get(){return;}
         let Some(id)=self.device.active_id().map(|s|s.to_string())else{return;};
         let Some(device)=self.devices.borrow().iter().find(|d|d.id==id).cloned()else{return;};
-        let dpi=self.dpi();
+        let Some(dpi)=self.scan_dpi()else{return;};
         self.saved_device.replace(id.clone());self.save_settings();
         self.begin("Scan läuft …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
@@ -490,8 +517,26 @@ impl Ui {
                     self.saved_device.replace(id);
                 }
                 self.devices.replace(devices.clone());
-                self.end(&if devices.is_empty(){"Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.".into()}
-                    else{format!("{} Scanner gefunden.",devices.len())},!devices.is_empty());
+                if devices.is_empty(){
+                    self.apply_scan_resolutions(&[]);
+                    self.end("Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.",false);
+                }else{self.request_resolutions();}
+            },
+            Message::Resolutions(id,result)=>{
+                if self.device.active_id().as_deref()!=Some(id.as_str()){
+                    self.end("Scanner-Auswahl wurde geändert. Bitte Scanner erneut suchen.",false);
+                    return;
+                }
+                match result{
+                    Ok(values)=>{
+                        self.apply_scan_resolutions(&values);
+                        self.end(&format!("{} Scanner gefunden. Maximale Scanauflösung: {} dpi.",self.devices.borrow().len(),values.last().copied().unwrap_or(0)),true);
+                    }
+                    Err(e)=>{
+                        self.apply_scan_resolutions(&[]);
+                        self.end(&e,false);
+                    }
+                }
             },
             Message::Loaded(img,regions,dpi,scan_info)=>{
                 match preview_surface(&img) {
@@ -580,7 +625,12 @@ impl Ui {
         });
         let u=self.clone();self.trim.connect_value_changed(move|_|u.canvas.queue_draw());
         let u=self.clone();self.format.connect_changed(move|_|u.controls());
-        let u=self.clone();self.resolution.connect_changed(move|_|u.controls());
+        let u=self.clone();self.resolution.connect_changed(move|_|{
+            if !u.changing_scan_resolution.get(){
+                if let Some(dpi)=u.scan_dpi(){u.preferred_scan_dpi.set(dpi);}
+                u.controls();
+            }
+        });
         let u=self.clone();self.storage_resolution.connect_changed(move|_|{
             if !u.changing_storage_resolution.get(){
                 if let Some(dpi)=u.output_dpi(){u.preferred_output_dpi.set(dpi);}
@@ -594,7 +644,7 @@ impl Ui {
             if !u.busy.get() && u.normalize_date().is_ok(){u.save_settings();}
         });
         self.date.add_controller(focus);
-        let u=self.clone();self.device.connect_changed(move|_|u.controls());
+        let u=self.clone();self.device.connect_changed(move|_|{if !u.busy.get(){u.request_resolutions();}});
         let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
         let gesture=gtk::GestureDrag::new();gesture.set_button(1);
         let u=self.clone();gesture.connect_drag_begin(move|_,x,y|{
@@ -666,7 +716,23 @@ mod ui_tests {
         let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg);
         ui.controls();
+        assert_eq!(ui.scan_dpi(),None);
+        assert!(!ui.scan.is_sensitive());
+        ui.apply_scan_resolutions(&[150,300]);
+        ui.controls();
+        assert_eq!(ui.scan_dpi(),Some(300));
+        assert_eq!(ui.output_dpi(),Some(300));
+        assert_eq!(ui.settings().dpi,1200);
+        ui.apply_scan_resolutions(&[150,300,600,1200,2400,4800]);
+        ui.controls();
+        assert_eq!(ui.scan_dpi(),Some(1200));
         assert_eq!(ui.output_dpi(),Some(600));
+        assert!(ui.resolution.set_active_id(Some("4800")));
+        ui.controls();
+        assert_eq!(ui.scan_dpi(),Some(4800));
+        assert!(ui.storage_resolution.set_active_id(Some("4800")));
+        ui.resolution.set_active_id(Some("1200"));
+        ui.controls();
         assert_eq!(ui.date.text().as_str(),"06.05.2001");
         ui.date.set_text("3.4.85");
         assert!(ui.normalize_date().is_ok());

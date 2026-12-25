@@ -440,22 +440,21 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
 // trigonometric functions for every output pixel. The wider kernel when
 // reducing the resolution also provides the necessary anti-aliasing low-pass.
 const PHASES:usize=2048;
-// 1200 -> 150 dpi is the widest supported reduction (8:1).
-const MAX_TAPS:usize=48;
+// The kernel expands with the actual reduction factor, including
+// noninteger ratios. Do not silently clamp high-DPI exports.
 struct Lanczos {
     radius:i32,
-    weights:Vec<[f32;MAX_TAPS]>,
+    weights:Vec<Vec<f32>>,
 }
 impl Lanczos {
-    fn new(reduction:u32)->Self {
-        let reduction=reduction.clamp(1,8);
-        let scale=reduction as f32;
-        let radius=3*reduction as i32;
+    fn new(reduction:f32)->Self {
+        let scale=reduction.max(1.);
+        let radius=(3.*scale).ceil() as i32;
         let sinc=|x:f32| {if x.abs()<1e-6 {1.} else {let a=x*std::f32::consts::PI; a.sin()/a}};
         let mut weights=Vec::with_capacity(PHASES);
         for phase in 0..PHASES {
             let frac=phase as f32/PHASES as f32;
-            let mut kernel=[0.;MAX_TAPS];
+            let mut kernel=vec![0.;(2*radius) as usize];
             for j in 0..2*radius {
                 let x=(j as f32-radius as f32+1.-frac)/scale;
                 kernel[j as usize]=if x.abs()<3. {sinc(x)*sinc(x/3.)} else {0.};
@@ -466,29 +465,25 @@ impl Lanczos {
         }
         Self{radius,weights}
     }
-    fn axis(&self,pos:f32,limit:u32)->([usize;MAX_TAPS],&[f32;MAX_TAPS]) {
+    fn axis(&self,pos:f32)->(i32,&[f32]) {
         let floor=pos.floor();
         let phase=((pos-floor)*PHASES as f32).round() as usize;
         let (base,phase)=if phase==PHASES {(floor as i32+1,0)}else{(floor as i32,phase)};
-        let mut indices=[0;MAX_TAPS];
-        for j in 0..self.radius*2 {
-            indices[j as usize]=(base-self.radius+1+j).clamp(0,limit as i32-1) as usize;
-        }
-        (indices,&self.weights[phase])
+        (base-self.radius+1,&self.weights[phase])
     }
     fn sample(&self,img:&RgbImage,x:f32,y:f32)->[u8;3] {
         let (w,h)=img.dimensions();
         if x<0. || y<0. || x>w as f32 || y>h as f32 {return [255;3];}
-        let (xs,wx)=self.axis(x-0.5,w);
-        let (ys,wy)=self.axis(y-0.5,h);
+        let (xs,wx)=self.axis(x-0.5);
+        let (ys,wy)=self.axis(y-0.5);
         let taps=(self.radius*2) as usize;
         let src=img.as_raw();
         let mut color=[0.;3];
         for j in 0..taps {
             let mut row=[0.;3];
-            let base=ys[j]*w as usize*3;
+            let base=(ys+j as i32).clamp(0,h as i32-1) as usize*w as usize*3;
             for i in 0..taps {
-                let offset=base+xs[i]*3;
+                let offset=base+(xs+i as i32).clamp(0,w as i32-1) as usize*3;
                 let weight=wx[i];
                 row[0]+=src[offset] as f32*weight;
                 row[1]+=src[offset+1] as f32*weight;
@@ -500,15 +495,15 @@ impl Lanczos {
     }
 }
 pub fn crop(img:&RgbImage,r:&Region)->RgbImage {
-    crop_scaled(img,r,1)
+    crop_scaled(img,r,1.)
 }
-pub fn crop_scaled(img:&RgbImage,r:&Region,reduction:u32)->RgbImage {
-    let reduction=reduction.clamp(1,8);
-    let factor=1./reduction as f32;
+pub fn crop_scaled(img:&RgbImage,r:&Region,reduction:f32)->RgbImage {
+    let reduction=reduction.max(1.);
+    let factor=1./reduction;
     let (w,h)=((r.width*factor).round().max(1.) as u32,(r.height*factor).round().max(1.) as u32);
     // Exact integer crops are lossless; tilted crops and scaled crops use
     // the same single-pass inverse mapping with Lanczos3.
-    let out=if reduction==1 && r.angle.abs()<0.00001
+    let out=if reduction==1. && r.angle.abs()<0.00001
         && r.cx-r.width/2.>=0. && r.cy-r.height/2.>=0.
         && (r.cx-r.width/2.).round() as u32+w<=img.width()
         && (r.cy-r.height/2.).round() as u32+h<=img.height()
@@ -647,14 +642,14 @@ mod tests {
     #[test]
     fn lanczos_preserves_pixel_centres_and_flat_colors() {
         let img=RgbImage::from_fn(40,40,|x,y|Rgb([x as u8*3,y as u8*3,87]));
-        let filter=Lanczos::new(1);
+        let filter=Lanczos::new(1.);
         for (x,y) in [(0,0),(7,5),(21,19),(39,39)] {
             assert_eq!(filter.sample(&img,x as f32+0.5,y as f32+0.5),img.get_pixel(x,y).0);
         }
         let flat=RgbImage::from_pixel(100,100,Rgb([23,111,205]));
         let r=Region{cx:50.,cy:50.,width:60.,height:40.,angle:0.123,turns:0};
         for reduction in [1,2,4,8] {
-            let out=crop_scaled(&flat,&r,reduction);
+            let out=crop_scaled(&flat,&r,reduction as f32);
             assert_eq!(out.dimensions(),((60.0_f32/reduction as f32).round() as u32,(40.0_f32/reduction as f32).round() as u32));
             assert!(out.pixels().all(|p|p.0==[23,111,205]));
         }
@@ -665,7 +660,7 @@ mod tests {
             // Avoid edge extension at the large support of the 8:1 filter.
             let img=RgbImage::from_fn(160,160,|x,y|Rgb([if (x+y)%2==0 {0}else{255};3]));
             let r=Region::from_rect(40.,40.,120.,120.);
-            let out=crop_scaled(&img,&r,reduction);
+            let out=crop_scaled(&img,&r,reduction as f32);
             assert_eq!(out.dimensions(),(80/reduction,80/reduction));
             assert!(out.pixels().all(|p|(126..=129).contains(&p[0])));
         }

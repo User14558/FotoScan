@@ -122,6 +122,70 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     Ok(parse_devices(&String::from_utf8_lossy(&bytes)))
 }
 
+// SANE advertises the resolution constraint for the selected device and mode.
+// scanimage --help reports either a word list, a range, or a single value.
+fn parse_resolutions(text:&str,preferred:u32)->Vec<u32>{
+    fn number(s:&str)->Option<f64>{
+        let s=s.trim().trim_end_matches("dpi").trim();
+        s.parse::<f64>().ok().filter(|n|n.is_finite()&&*n>0.)
+    }
+    fn integer(n:f64)->Option<u32>{
+        if n>=1.&&n<=65535.&&(n-n.round()).abs()<1e-6{Some(n.round() as u32)}else{None}
+    }
+    for line in text.lines(){
+        let line=line.trim_start();
+        let Some(rest)=line.strip_prefix("--resolution") else{continue;};
+        if !rest.starts_with(char::is_whitespace){continue;}
+        if rest.contains("[inactive]"){continue;}
+        let spec=rest.split(['[','(']).next().unwrap_or("").trim();
+        let mut values=Vec::new();
+        if let Some((lo,hi))=spec.split_once(".."){
+            let (Some(lo),Some(hi))=(number(lo),number(hi))else{continue;};
+            if lo>hi||hi>65535.{continue;}
+            let step=rest.split_once("in steps of ").and_then(|(_,s)|s.split(')').next()).and_then(number);
+            let valid=|n:u32|{
+                let x=n as f64;
+                x>=lo-1e-6&&x<=hi+1e-6&&step.is_none_or(|step|{
+                    let q=(x-lo)/step;(q-q.round()).abs()<1e-5
+                })
+            };
+            // Include the true first/last supported integer, common photographic
+            // densities, current backend default and the saved preference.
+            let mut candidates=(lo.ceil() as u32..=hi.floor() as u32).filter(|n|valid(*n));
+            if let Some(first)=candidates.next(){
+                values.push(first);
+                if let Some(last)=candidates.next_back(){values.push(last);}
+            }
+            values.extend([75,100,150,200,300,400,600,800,1200,1600,2400,3200,4800,6400,9600,19200,preferred].into_iter().filter(|n|valid(*n)));
+            if let Some(n)=rest.split_once('[').and_then(|(_,s)|s.split(']').next()).and_then(number).and_then(integer).filter(|n|valid(*n)){values.push(n);}
+            if hi-lo<=64.{values.extend((lo.ceil() as u32..=hi.floor() as u32).filter(|n|valid(*n)));}
+        }else{
+            // A word list must be understood completely, never guess a limit.
+            let Some(list)=spec.split('|').map(|s|number(s).and_then(integer)).collect::<Option<Vec<_>>>()else{continue;};
+            values=list;
+        }
+        values.sort_unstable();values.dedup();
+        if !values.is_empty(){return values;}
+    }
+    Vec::new()
+}
+
+pub fn resolutions(device:&str,preferred:u32,cancel:&AtomicBool)->Result<Vec<u32>,String>{
+    let mut out=tempfile::tempfile().map_err(|e|e.to_string())?;
+    let mut err=tempfile::tempfile().map_err(|e|e.to_string())?;
+    let mut child=Command::new("scanimage")
+        .args(["-d",device,"--mode","Color","--help"])
+        .env("LC_ALL","C").stdin(Stdio::null())
+        .stdout(Stdio::from(out.try_clone().map_err(|e|e.to_string())?))
+        .stderr(Stdio::from(err.try_clone().map_err(|e|e.to_string())?))
+        .spawn().map_err(|e|format!("Scanner-Auflösungen konnten nicht abgefragt werden: {e}"))?;
+    let status=wait(&mut child,cancel,Duration::from_secs(60),||{})?;
+    if !status.success(){return Err(format!("Scanner-Auflösungen konnten nicht abgefragt werden: {}",read_text(&mut err).trim()));}
+    let mut help=read_text(&mut out);help.push('\n');help.push_str(&read_text(&mut err));
+    let values=parse_resolutions(&help,preferred);
+    if values.is_empty(){Err("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen. Bitte Scanner erneut suchen.".into())}else{Ok(values)}
+}
+
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
 pub fn scan(
     device: &str,
@@ -159,11 +223,26 @@ pub fn scan(
     if cancel.load(Ordering::Acquire) {
         return Err("Scan abgebrochen.".into());
     }
-    image::ImageReader::with_format(
+    // Large high-DPI PNM scans can exceed image's default 512 MiB limit.
+    // Raise it only when Linux reports enough available RAM for decoding,
+    // the original image, and subsequent processing.
+    let bytes=data.as_file().metadata().map_err(|e|e.to_string())?.len();
+    let mut limits=image::Limits::default();
+    if let Some(available)=std::fs::read_to_string("/proc/meminfo").ok().and_then(|s|{
+        s.lines().find(|l|l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()
+    }).map(|kb|kb.saturating_mul(1024)){
+        let budget=available/3;
+        if bytes>budget{
+            return Err(format!("Der Scan benötigt zu viel Arbeitsspeicher ({} MiB Rohdaten). Bitte niedrigere Scanauflösung wählen.",bytes/(1024*1024)));
+        }
+        limits.max_alloc=Some(budget.max(limits.max_alloc.unwrap_or(0)));
+    }
+    let mut reader=image::ImageReader::with_format(
         std::io::BufReader::new(File::open(data.path()).map_err(|e| e.to_string())?),
         image::ImageFormat::Pnm,
-    )
-    .decode()
+    );
+    reader.limits(limits);
+    reader.decode()
     .map(|img| img.into_rgb8())
     .map_err(|e| format!("Scanbild konnte nicht gelesen werden: {e}"))
 }
@@ -171,6 +250,19 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scanner_resolution_lists_and_ranges(){
+        assert_eq!(parse_resolutions("  --resolution 75|150|300|600|1200|2400|4800dpi [300]",600),vec![75,150,300,600,1200,2400,4800]);
+        assert_eq!(parse_resolutions("  --resolution 150|300dpi [300]",4800),vec![150,300]);
+        assert_eq!(parse_resolutions("  --resolution 300.0dpi [300]",600),vec![300]);
+        let range=parse_resolutions("  --resolution 50..1200dpi (in steps of 1) [100]",350);
+        assert!(range.contains(&350));assert_eq!(range.first(),Some(&50));assert_eq!(range.last(),Some(&1200));
+        let stepped=parse_resolutions("  --resolution 100..1050dpi (in steps of 100) [300]",450);
+        assert_eq!(stepped.last(),Some(&1000));assert!(!stepped.contains(&450));
+        assert!(parse_resolutions("  --resolution 75|bad|600dpi [300]",600).is_empty());
+        assert!(parse_resolutions("  --resolution 300dpi [inactive]",600).is_empty());
+        assert!(parse_resolutions("  --x-resolution 300dpi [300]",600).is_empty());
+    }
     fn record(id:&str,make:&str,model:&str)->String{
         format!("{DEVICE_BEGIN}{id}\t{make}\t{model}{DEVICE_END}\n")
     }

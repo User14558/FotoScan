@@ -45,15 +45,23 @@ fn parse_date_at(text:&str,today:NaiveDate)->Result<Option<NaiveDate>,String>{
     Ok(Some(date))
 }
 
-pub const DPI_VALUES:[u32;4]=[150,300,600,1200];
-/// Determine the integer downsampling ratio and effective output density.
+pub const DPI_VALUES:[u32;12]=[150,200,300,400,600,800,1200,1600,2400,3200,4800,9600];
+pub fn valid_dpi(dpi:u32)->bool{(1..=65535).contains(&dpi)}
+pub fn output_choices(scan:u32,preferred:u32)->Vec<u32>{
+    if !valid_dpi(scan){return Vec::new();}
+    let mut values:Vec<_>=DPI_VALUES.into_iter().filter(|&n|n<=scan).collect();
+    values.push(scan);
+    if (150..=scan).contains(&preferred){values.push(preferred);}
+    values.sort_unstable();values.dedup();values
+}
+/// Determine the (possibly fractional) downsampling ratio and effective output density.
 /// For imports the input DPI is unknown; preserve pixels and omit DPI.
-pub fn resolution_plan(scan:Option<u32>,output:Option<u32>)->Result<(u32,Option<u32>),String>{
+pub fn resolution_plan(scan:Option<u32>,output:Option<u32>)->Result<(f32,Option<u32>),String>{
     match (scan,output) {
-        (None,None)=>Ok((1,None)),
-        (Some(input),None) if DPI_VALUES.contains(&input)=>Ok((1,Some(input))),
-        (Some(input),Some(output)) if DPI_VALUES.contains(&input)&&DPI_VALUES.contains(&output)&&output<=input=>
-            Ok((input/output,Some(output))),
+        (None,None)=>Ok((1.,None)),
+        (Some(input),None) if valid_dpi(input)=>Ok((1.,Some(input))),
+        (Some(input),Some(output)) if valid_dpi(input)&&valid_dpi(output)&&output<=input&&(output>=150||output==input)=>
+            Ok((input as f32/output as f32,Some(output))),
         _=>Err("Die Speicherauflösung darf die tatsächliche Scanauflösung nicht überschreiten. Bei geöffneten Bildern ohne bekannte Auflösung bleibt die Pixelzahl erhalten.".into()),
     }
 }
@@ -231,7 +239,7 @@ pub fn export(
         if cancel.load(Ordering::Acquire) {return Err(format!("Export abgebrochen. {saved} Fotos bereits gespeichert."));}
         let result=(||{
             let adjusted=r.with_trim(o.trim_px,img.width(),img.height());
-            let cropped=if reduction>1 {crop_scaled(img,&adjusted,reduction)}else{crop(img,&adjusted)};
+            let cropped=if reduction>1. {crop_scaled(img,&adjusted,reduction)}else{crop(img,&adjusted)};
             let bytes=match o.format.as_str() {
                 "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date),o.scan_info.as_ref())?,
                 "png"|"tif"=>{
@@ -312,8 +320,8 @@ mod tests {
         let r=Region::from_rect(0.,0.,160.,80.);
         let date=parse_date("6.5.2001").unwrap();
         let mut n=0;
-        for input in DPI_VALUES {
-            for output in DPI_VALUES {
+        for input in [150,300,600,1200] {
+            for output in [150,300,600,1200] {
                 if output>input {
                     assert!(resolution_plan(Some(input),Some(output)).is_err());
                     continue;
@@ -328,9 +336,28 @@ mod tests {
                 assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),output as u16);
             }
         }
-        assert_eq!(resolution_plan(None,None).unwrap(),(1,None));
+        assert_eq!(resolution_plan(None,None).unwrap(),(1.,None));
         assert!(resolution_plan(None,Some(300)).is_err());
-        assert!(resolution_plan(Some(600),Some(200)).is_err());
+        assert_eq!(resolution_plan(Some(600),Some(200)).unwrap(),(3.,Some(200)));
+        assert!(resolution_plan(Some(600),Some(700)).is_err());
+    }
+    #[test]
+    fn high_and_noninteger_scan_dpi_export(){
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(160,80,image::Rgb([80,120,160]));
+        let r=Region::from_rect(0.,0.,160.,80.);
+        let date=parse_date("6.5.2001").unwrap();
+        for (i,(input,output,w,h)) in [(4800,300,10,5),(400,150,60,30),(2400,600,40,20),(75,75,160,80)].into_iter().enumerate(){
+            let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+                quality:95,dpi:Some(input),output_dpi:Some(output),trim_px:0.,scan_info:None,date};
+            export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+            let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{:02}.jpg",i+1))).unwrap();
+            assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(w,h));
+            assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),output as u16);
+        }
+        assert_eq!(output_choices(75,600),vec![75]);
+        assert_eq!(output_choices(350,600),vec![150,200,300,350]);
+        assert!(output_choices(4800,600).contains(&4800));
     }
     #[test]
     fn margin_is_applied_before_resolution_reduction() {

@@ -71,6 +71,17 @@ pub fn trim_pixels(mm:f64,px:f64,scan_dpi:Option<u32>)->f32 {
     if v.is_finite(){v as f32}else{0.}
 }
 
+/// The UI's extra trim is relative to the constant automatic safety inset.
+pub const BASE_TRIM_MM:f64=0.5;
+pub const MAX_EXTRA_TRIM_MM:f64=5.;
+pub const MAX_EXTRA_TRIM_PX:f64=150.;
+pub fn extra_trim_pixels(extra_mm:f64,extra_px:f64,scan_dpi:Option<u32>)->f32{
+    let extra=if extra_mm.is_finite(){extra_mm.clamp(0.,MAX_EXTRA_TRIM_MM)}else{0.};
+    let px=if extra_px.is_finite(){extra_px.clamp(0.,MAX_EXTRA_TRIM_PX)}else{0.};
+    // Without a known physical density a millimetre inset cannot be computed.
+    trim_pixels(BASE_TRIM_MM+extra,px,scan_dpi)
+}
+
 // A small closing operation connects weak edges and bridges tiny highlights.
 fn morphology(src: &[bool], w: usize, h: usize, dilate: bool) -> Vec<bool> {
     let mut dst = vec![false; w*h];
@@ -541,6 +552,23 @@ pub fn crop_scaled(img:&RgbImage,r:&Region,reduction:f32)->RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn safety_trim_is_applied_once_before_output_scaling(){
+        for dpi in [300,600,1200,4800]{
+            let base=extra_trim_pixels(0.,0.,Some(dpi));
+            let extra=extra_trim_pixels(2.,0.,Some(dpi));
+            assert!((base-0.5*dpi as f32/25.4).abs()<0.0001);
+            assert!((extra-2.5*dpi as f32/25.4).abs()<0.0001);
+            assert_eq!(extra_trim_pixels(-1.,0.,Some(dpi)),base);
+            assert_eq!(extra_trim_pixels(10.,0.,Some(dpi)),extra_trim_pixels(5.,0.,Some(dpi)));
+            let r=Region::from_rect(0.,0.,4000.,3000.);
+            let cropped=r.with_trim(base,4000,3000);
+            assert!((cropped.width-(4000.-2.*base)).abs()<0.0005);
+        }
+        assert_eq!(extra_trim_pixels(0.,0.,None),0.);
+        assert_eq!(extra_trim_pixels(0.,7.,None),7.);
+        assert_eq!(extra_trim_pixels(0.,-7.,None),0.);
+    }
     #[test]
     fn millimeter_margin_scales_with_original_scan_density() {
         for dpi in [150,300,600,1200] {

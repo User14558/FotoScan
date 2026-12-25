@@ -1,8 +1,9 @@
-use image::RgbImage;
+use image::{Rgb,RgbImage};
 use serde::{Deserialize,Serialize};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileExt,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -362,6 +363,109 @@ fn area_arguments(geometry:Option<Geometry>,area:ScanArea)->Result<Vec<String>,S
     }
 }
 
+// Read the binary PNM as it grows without buffering the full image in RAM.
+// The finished scan is still decoded normally at full resolution.
+const LIVE_MAX_SIDE:u32=1200;
+const LIVE_EMPTY:Rgb<u8>=Rgb([38,43,48]);
+#[derive(Clone,Copy,Debug)]
+struct PnmHeader{
+    width:u32,
+    height:u32,
+    max:u32,
+    channels:usize,
+    sample_bytes:usize,
+    data_offset:u64,
+    row_bytes:usize,
+}
+fn pnm_header(bytes:&[u8])->Option<PnmHeader>{
+    fn token<'a>(bytes:&'a [u8],pos:&mut usize)->Option<&'a [u8]>{
+        loop{
+            while bytes.get(*pos).is_some_and(|b|b.is_ascii_whitespace()){*pos+=1;}
+            if bytes.get(*pos)==Some(&b'#'){
+                while *bytes.get(*pos)?!=b'\n'{*pos+=1;}
+            }else{break;}
+        }
+        let start=*pos;
+        while bytes.get(*pos).is_some_and(|b|!b.is_ascii_whitespace()&&*b!=b'#'){*pos+=1;}
+        // Require a terminator: the writer may still be writing this token.
+        if start==*pos||*pos>=bytes.len(){None}else{Some(&bytes[start..*pos])}
+    }
+    let mut pos=0;
+    let channels=match token(bytes,&mut pos)?{b"P6"=>3,b"P5"=>1,_=>return None};
+    let number=|t:&[u8]|std::str::from_utf8(t).ok()?.parse::<u32>().ok();
+    let width=number(token(bytes,&mut pos)?)?;
+    let height=number(token(bytes,&mut pos)?)?;
+    let max=number(token(bytes,&mut pos)?)?;
+    if width==0||height==0||max==0||max>65535{return None;}
+    // Consume exactly the single separator after maxval, NOT arbitrary
+    // whitespace or comments: those bytes can already be image pixels.
+    let delimiter=*bytes.get(pos)?;
+    if !delimiter.is_ascii_whitespace(){return None;}
+    pos+=1;
+    if delimiter==b'\r'{
+        if *bytes.get(pos)?==b'\n'{pos+=1;}
+    }
+    let sample_bytes=if max>255{2}else{1};
+    let row_bytes=(width as usize).checked_mul(channels)?.checked_mul(sample_bytes)?;
+    if row_bytes>32*1024*1024{return None;}
+    Some(PnmHeader{width,height,max,channels,sample_bytes,data_offset:pos as u64,row_bytes})
+}
+struct LivePreview{
+    header:Option<PnmHeader>,
+    image:Option<RgbImage>,
+    row:Vec<u8>,
+    next_y:u32,
+    disabled:bool,
+}
+impl LivePreview{
+    fn new()->Self{
+        Self{header:None,image:None,row:Vec::new(),next_y:0,disabled:false}
+    }
+    fn poll(&mut self,file:&File)->Option<(RgbImage,f64)>{
+        if self.disabled{return None;}
+        if self.header.is_none(){
+            // PNM headers are short; a malformed or extremely large header
+            // merely disables the optional preview, never the main scan.
+            let mut buf=vec![0;64*1024];
+            let n=file.read_at(&mut buf,0).ok()?;
+            if let Some(header)=pnm_header(&buf[..n]){
+                let scale=(LIVE_MAX_SIDE as f64/header.width.max(header.height) as f64).min(1.);
+                let w=(header.width as f64*scale).round().max(1.) as u32;
+                let h=(header.height as f64*scale).round().max(1.) as u32;
+                self.image=Some(RgbImage::from_pixel(w,h,LIVE_EMPTY));
+                self.row.resize(header.row_bytes,0);
+                self.header=Some(header);
+            }else{
+                if n==buf.len(){self.disabled=true;}
+                return None;
+            }
+        }
+        let header=self.header?;
+        let image=self.image.as_mut()?;
+        let (w,h)=image.dimensions();
+        let complete_rows=(file.metadata().ok()?.len().saturating_sub(header.data_offset)/header.row_bytes as u64).min(header.height as u64) as u32;
+        let old_y=self.next_y;
+        while self.next_y<h{
+            let sy=((2*self.next_y as u64+1)*header.height as u64/(2*h as u64)) as u32;
+            if sy>=complete_rows{break;}
+            let offset=header.data_offset+sy as u64*header.row_bytes as u64;
+            if file.read_exact_at(&mut self.row,offset).is_err(){break;}
+            for x in 0..w{
+                let sx=((2*x as u64+1)*header.width as u64/(2*w as u64)) as usize;
+                let sample=|c:usize| {
+                    let i=(sx*header.channels+c)*header.sample_bytes;
+                    let raw=if header.sample_bytes==2{u16::from_be_bytes([self.row[i],self.row[i+1]]) as u32}else{self.row[i] as u32};
+                    ((raw.min(header.max)*255+header.max/2)/header.max) as u8
+                };
+                let color=if header.channels==1{[sample(0);3]}else{[sample(0),sample(1),sample(2)]};
+                image.put_pixel(x,self.next_y,Rgb(color));
+            }
+            self.next_y+=1;
+        }
+        if self.next_y==old_y{None}else{Some((image.clone(),complete_rows as f64/header.height as f64))}
+    }
+}
+
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
 pub fn scan(
     device: &str,
@@ -370,6 +474,7 @@ pub fn scan(
     geometry: Option<Geometry>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f64),
+    mut preview: impl FnMut(RgbImage),
 ) -> Result<RgbImage, String> {
     // Use the scanner-specific cached geometry. Do not query --help here.
     let area_args=area_arguments(geometry,area)?;
@@ -387,15 +492,26 @@ pub fn scan(
         .spawn()
         .map_err(|e| format!("Scan konnte nicht gestartet werden: {e}"))?;
     let mut last = -1.0;
+    let mut live=LivePreview::new();
+    let mut last_preview=Instant::now();
     let status = wait(&mut child, cancel, Duration::from_secs(20 * 60), || {
         // scanimage reports progress on stderr using carriage returns.
         let text = read_text(&mut read_log);
         if let Some(percent) = text.split('%').rev().nth(1).and_then(|part| {
             part.split_whitespace().last()?.parse::<f64>().ok()
         }) {
-            if (0.0..=100.0).contains(&percent) && percent != last {
+            if (0.0..=100.0).contains(&percent) && percent > last {
                 last = percent;
                 progress(percent / 100.0);
+            }
+        }
+        // Throttle copying preview frames. Read only newly available
+        // downsampled rows; never compete with full-resolution decoding.
+        if last_preview.elapsed()>=Duration::from_millis(250){
+            last_preview=Instant::now();
+            if let Some((frame,fraction))=live.poll(data.as_file()){
+                preview(frame);
+                if fraction*100.>last{last=fraction*100.;progress(fraction);}
             }
         }
     })?;
@@ -405,6 +521,8 @@ pub fn scan(
     if cancel.load(Ordering::Acquire) {
         return Err("Scan abgebrochen.".into());
     }
+    // Publish the last lines even if the scanner finished between polls.
+    if let Some((frame,_))=live.poll(data.as_file()){preview(frame);}
     // Large high-DPI PNM scans can exceed image's default 512 MiB limit.
     // Raise it only when Linux reports enough available RAM for decoding,
     // the original image, and subsequent processing.
@@ -432,6 +550,45 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progressive_pnm_handles_incomplete_header_and_rows(){
+        use std::io::Write;
+        let mut f=tempfile::tempfile().unwrap();
+        let mut live=LivePreview::new();
+        f.write_all(b"P6\n# SANE data\n2 3\n25").unwrap();
+        assert!(live.poll(&f).is_none());
+        f.write_all(b"5\n").unwrap();
+        // The first sample is itself a linefeed. It must not be skipped.
+        f.write_all(&[10,20,30,40,50,60,70]).unwrap();
+        let (first,p)=live.poll(&f).unwrap();
+        assert_eq!(first.dimensions(),(2,3));
+        assert_eq!(*first.get_pixel(0,0),Rgb([10,20,30]));
+        assert_eq!(*first.get_pixel(0,1),LIVE_EMPTY);
+        assert!((p-1./3.).abs()<1e-8);
+        assert!(live.poll(&f).is_none());
+        f.write_all(&[80,90,100,110,120,130,140,150,160,170,180]).unwrap();
+        let (last,p)=live.poll(&f).unwrap();
+        assert_eq!(*last.get_pixel(0,1),Rgb([70,80,90]));
+        assert_eq!(*last.get_pixel(1,2),Rgb([160,170,180]));
+        assert_eq!(p,1.);
+        assert!(live.poll(&f).is_none());
+    }
+    #[test]
+    fn progressive_pnm_16_bit_and_large_image_scaling(){
+        use std::io::Write;
+        let mut f=tempfile::tempfile().unwrap();
+        f.write_all(b"P5\n2 1\n65535\n").unwrap();
+        f.write_all(&[0x80,0x00,0xff,0xff]).unwrap();
+        let (frame,_)=LivePreview::new().poll(&f).unwrap();
+        assert_eq!(*frame.get_pixel(0,0),Rgb([128;3]));
+        assert_eq!(*frame.get_pixel(1,0),Rgb([255;3]));
+        let mut f=tempfile::tempfile().unwrap();
+        f.write_all(b"P6\n2400 4\n255\n").unwrap();
+        f.write_all(&vec![128;2400*4*3]).unwrap();
+        let (frame,_)=LivePreview::new().poll(&f).unwrap();
+        assert_eq!(frame.dimensions(),(1200,2));
+        assert!(frame.pixels().all(|p|*p==Rgb([128;3])));
+    }
     #[test]
     fn scanner_resolution_lists_and_ranges(){
         assert_eq!(parse_resolutions("  --resolution 75|150|300|600|1200|2400|4800dpi [300]",600),vec![75,150,300,600,1200,2400,4800]);
@@ -503,8 +660,13 @@ mod tests {
         let geometry=if caps.geometry.is_some_and(|g|g.is_pixels())&&caps.geometry_dpi!=Some(dpi){
             geometry_at_dpi("test:0",dpi,&cancel).unwrap()
         }else{caps.geometry};
-        let full=scan("test:0",dpi,ScanArea::Full,geometry,&cancel,|_|{}).unwrap();
-        let half=scan("test:0",dpi,ScanArea::Half,geometry,&cancel,|_|{}).unwrap();
+        let mut live_frames=0;
+        let full=scan("test:0",dpi,ScanArea::Full,geometry,&cancel,|_|{},|frame|{
+            assert!(frame.width().max(frame.height())<=LIVE_MAX_SIDE);
+            live_frames+=1;
+        }).unwrap();
+        assert!(live_frames>0,"SANE test scanner must publish a PNM preview");
+        let half=scan("test:0",dpi,ScanArea::Half,geometry,&cancel,|_|{},|_|{}).unwrap();
         assert_eq!(full.width(),half.width());
         assert!(full.height().abs_diff(half.height()*2)<=2);
     }

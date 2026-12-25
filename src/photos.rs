@@ -367,6 +367,32 @@ fn refine_edges(img:&RgbImage,r:&mut Region,bg:[u8;3],scale:f32) {
     }
 }
 
+// A bright area inside a photo can look like the scanner lid, leaving
+// disconnected darker motifs in the segmentation mask. They are not separate
+// photos if their fitted rectangles are contained in an outer photo.
+// Work in the larger rectangle's *rotated* coordinates, not in its AABB:
+// two genuine neighbouring tilted photos can have overlapping AABBs.
+fn suppress_nested_regions(regions:&mut Vec<Region>,detection_pixel:f32) {
+    regions.sort_by(|a,b|(b.width*b.height).total_cmp(&(a.width*a.height)));
+    let mut kept:Vec<Region>=Vec::with_capacity(regions.len());
+    for candidate in regions.drain(..) {
+        let corners=candidate.corners();
+        // Allow only a tiny tolerance for downsampling and edge fitting:
+        // at most two detection-image pixels and 2% of the smaller side.
+        let tolerance=(2.*detection_pixel).min(0.02*candidate.width.min(candidate.height));
+        let nested=kept.iter().any(|outer|{
+            let (s,c)=outer.angle.sin_cos();
+            corners.iter().all(|&(x,y)|{
+                let (dx,dy)=(x-outer.cx,y-outer.cy);
+                (c*dx+s*dy).abs()<=outer.width/2.+tolerance &&
+                (-s*dx+c*dy).abs()<=outer.height/2.+tolerance
+            })
+        });
+        if !nested {kept.push(candidate);}
+    }
+    *regions=kept;
+}
+
 pub fn detect(full: &RgbImage) -> Vec<Region> {
     let (fw,fh)=full.dimensions();
     if fw<8 || fh<8 { return Vec::new(); }
@@ -422,6 +448,7 @@ pub fn detect(full: &RgbImage) -> Vec<Region> {
         refine_edges(full,&mut r,bg,sx.max(sy));
         result.push(r);
     }
+    suppress_nested_regions(&mut result,(fw as f32/w as f32).max(fh as f32/h as f32));
     result.sort_by(|a,b| {
         // Read photos in rows from top to bottom, then from left to right.
         let ra=(a.cy/((fh as f32/15.).max(1.))).round() as i32;
@@ -617,6 +644,46 @@ mod tests {
         let cropped=crop(&img,&regs[0]);
         assert!((cropped.width() as i32-500).abs()<12);
         assert!((cropped.height() as i32-240).abs()<12);
+    }
+    #[test]
+    fn isolated_motif_inside_photo_is_not_an_additional_photo() {
+        let img=RgbImage::from_fn(800,1000,|x,y|{
+            if (70..730).contains(&x) && (55..440).contains(&y) {
+                // Dark outer photo boundary, bright interior resembling the lid,
+                // and a large contrasting island disconnected from the boundary.
+                if x<104 || x>=696 || y<89 || y>=406 {
+                    Rgb([56,100,130])
+                }else if (300..500).contains(&x) && (175..300).contains(&y) {
+                    Rgb([105,52,80])
+                }else{Rgb([248,248,248])}
+            }else if (140..650).contains(&x) && (570..920).contains(&y) {
+                Rgb([70,118,92])
+            }else{Rgb([248,248,248])}
+        });
+        let regs=detect(&img);
+        assert_eq!(regs.len(),2,"{regs:?}");
+        assert!((regs[0].cx-400.).abs()<4. && (regs[0].cy-247.5).abs()<4.,"{:?}",regs[0]);
+        assert!((regs[0].width-660.).abs()<4. && (regs[0].height-385.).abs()<4.,"{:?}",regs[0]);
+        assert!((regs[1].cx-395.).abs()<4. && (regs[1].cy-745.).abs()<4.,"{:?}",regs[1]);
+    }
+    #[test]
+    fn nested_filter_respects_rotated_rectangles_and_keeps_neighbors(){
+        let outer=Region{cx:100.,cy:100.,width:100.,height:60.,angle:0.56,turns:0};
+        let inner=Region{cx:100.,cy:100.,width:50.,height:20.,angle:-0.2,turns:0};
+        // This neighbouring photo has overlapping axis-aligned bounds,
+        // but is outside the actual rotated rectangle.
+        let (cx,cy)=outer.transform(4.,44.);
+        let neighbor=Region{cx,cy,width:44.,height:24.,angle:outer.angle,turns:0};
+        // A separate photo partially overlapping the larger photo is not
+        // completely contained and must not be discarded.
+        let (cx,cy)=outer.transform(48.,0.);
+        let partial=Region{cx,cy,width:32.,height:20.,angle:outer.angle,turns:0};
+        let mut regs=vec![inner,neighbor.clone(),partial.clone(),outer.clone()];
+        suppress_nested_regions(&mut regs,1.);
+        assert_eq!(regs.len(),3,"{regs:?}");
+        assert_eq!(regs[0].corners(),outer.corners());
+        assert_eq!(regs[1].corners(),neighbor.corners());
+        assert_eq!(regs[2].corners(),partial.corners());
     }
     #[test]
     fn large_photo_touching_three_edges_is_recognised() {

@@ -1,4 +1,4 @@
-use crate::photos::{Region,crop};
+use crate::photos::{Region,crop,crop_scaled};
 use chrono::{Local,NaiveDate};
 use image::{RgbImage, DynamicImage, ImageFormat};
 use std::{io::{Write},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
@@ -10,6 +10,7 @@ pub struct Options {
     pub format: String,
     pub quality: u8,
     pub dpi: Option<u32>,
+    pub half_resolution: bool,
     pub date: Option<NaiveDate>,
 }
 
@@ -158,9 +159,11 @@ pub fn export(
     for r in regions {
         if cancel.load(Ordering::Acquire) {return Err(format!("Export abgebrochen. {saved} Fotos bereits gespeichert."));}
         let result=(||{
-            let cropped=crop(img,r);
+            let half=o.half_resolution&&o.dpi==Some(1200);
+            let cropped=if half {crop_scaled(img,r,true)}else{crop(img,r)};
+            let output_dpi=if half {Some(600)}else{o.dpi};
             let bytes=match o.format.as_str() {
-                "jpg"=>encode_jpeg(&cropped,o.quality,o.dpi,Some(date))?,
+                "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date))?,
                 "png"|"tif"=>{
                     let mut cursor=std::io::Cursor::new(Vec::new());
                     DynamicImage::ImageRgb8(cropped).write_to(&mut cursor,
@@ -195,6 +198,18 @@ mod tests {
         assert!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).is_none());
     }
     #[test]
+    fn half_resolution_export_updates_jpeg_density() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(100,80,image::Rgb([80,120,160]));
+        let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(1200),half_resolution:true,date:parse_date("6.5.2001").unwrap()};
+        let r=Region::from_rect(0.,0.,100.,80.);
+        export(&img,&[r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+        let bytes=std::fs::read(dir.path().join("Foto_20010506_01.jpg")).unwrap();
+        assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(50,40));
+        assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
+    }
+    #[test]
     fn german_date() {
         assert_eq!(parse_date("6.5.2001").unwrap(),NaiveDate::from_ymd_opt(2001,5,6));
         assert_eq!(parse_date("06.12.2010").unwrap(),NaiveDate::from_ymd_opt(2010,12,6));
@@ -209,7 +224,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),date:parse_date("6.5.2001").unwrap()};
+            quality:95,dpi:Some(600),half_resolution:false,date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,32.,32.);
         assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
         assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
@@ -248,7 +263,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),date:None};
+            quality:95,dpi:Some(600),half_resolution:false,date:None};
         let r=Region::from_rect(0.,0.,32.,32.);
         let before=Local::now().date_naive();
         let mut files=Vec::new();
@@ -271,7 +286,7 @@ mod tests {
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let r=Region::from_rect(0.,0.,32.,32.);
         let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-            quality:95,dpi:Some(600),date:parse_date("06.12.2010").unwrap()};
+            quality:95,dpi:Some(600),half_resolution:false,date:parse_date("06.12.2010").unwrap()};
         assert_eq!(export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
         assert!(dir.path().join("Foto_20101206_01.png").is_file());
         o.format="tif".into();

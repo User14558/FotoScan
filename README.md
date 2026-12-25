@@ -4,7 +4,7 @@
 
 FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Benutzeroberfläche verwendet GTK4. Der Canon CanoScan LiDE 400 ist das erste Zielgerät; es wird kein Canon-spezifischer Treiber eingebaut.
 
-**Entwicklungsstand: v0.1.2**
+**Entwicklungsstand: v0.1.3**
 
 ## Funktionen
 
@@ -13,13 +13,13 @@ FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfo
 - Ein vorhandenes Scanbild (JPEG, PNG, TIFF, PNM) öffnen, auch ohne Scanner.
 - Mehrere Fotos in einem Scanbild erkennen (auch am Bildrand) und deren geneigte Rechteckgrenzen anzeigen.
 - Bereiche manuell durch Aufziehen ergänzen, durch Anklicken auswählen und einzeln löschen.
-- Ausgewählten Fotobereich neigen oder für den Export um 90 Grad drehen.
+- Automatische Neigungserkennung mit einer Auflösung von 0,01°: grobe Rechtecksuche in der verkleinerten Scanansicht, anschließend robuste Kantenmessung im Originalscan. Manuelle Korrektur ebenfalls in 0,01°-Schritten; 90°-Drehungen bleiben verlustfrei.
 - JPEG-Ausgabe mit MozJPEG (Voreinstellung: 95 %), alternativ PNG und TIFF.
 - Gemeinsames Aufnahmedatum für den Export, z. B. `6.5.2001` oder `06.12.2010`, ohne Uhrzeiteingabe. Ohne Eingabe wird das heutige lokale Datum verwendet; bei JPEG wird es auch in EXIF geschrieben.
 - Sichere, kollisionsfreie Dateinamen mit Datum und Zähler ab `_01`. Pro Datum wird im Zielordner die höchste vorhandene Nummer gesucht und um 1 erhöht, unabhängig von Präfix und Bildformat. Lücken unterhalb der höchsten noch vorhandenen Nummer bleiben frei; Dateien werden nie überschrieben.
-- JPEG-Scanauflösung als JFIF-Dichte übernehmen. Bei importierten Scanbildern wird keine DPI-Zahl angenommen.
+- JPEG-Ausgabeauflösung als JFIF-Dichte übernehmen. Bei importierten Scanbildern wird keine DPI-Zahl angenommen.
 - Fortschritt, Abbruch, zuletzt verwendete Scanner-, Zielordner- und Ausgabe-Einstellungen.
-- Kein KI-Filter, keine Farbrestauration, keine automatische Schärfung. Bei gedrehten Fotos ist eine einmalige bilineare Interpolation für das Geraderichten erforderlich.
+- Kein KI-Filter, keine Farbrestauration, keine automatische Schärfung. Geneigte Fotos werden in einem einzigen Lanczos3-Interpolationsschritt geraderichtet. Unverdrehte Zuschnitte und 90°-Drehungen benötigen ohne Skalierung keine Interpolation. Optional kann ein 1200-dpi-Scan direkt mit 600 dpi gespeichert werden: Geraderichten und Verkleinern erfolgen gemeinsam mit einem antialiasenden Lanczos3-Filter. Standardmäßig bleibt die ursprüngliche Scanauflösung erhalten.
 
 ## Linux (CachyOS / Arch Linux)
 
@@ -34,11 +34,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.2-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.3-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.2-Linux-x64.tar.gz
-cd FotoScan-v0.1.2-Linux-x64
+tar -xzf FotoScan-v0.1.3-Linux-x64.tar.gz
+cd FotoScan-v0.1.3-Linux-x64
 ./FotoScan
 ```
 
@@ -47,7 +47,7 @@ Kein Wine und keine Rust-Installation zum Starten notwendig. GTK4 und SANE müss
 ### Bedienung
 
 1. Scanner über USB anschließen, FotoScan öffnen und nach Scannern suchen.
-2. Fotos mit Abstand voneinander auf die Glasfläche legen; sie dürfen auch am Glasrand liegen. Den Deckel schließen, möglichst etwas sichtbare Hintergrundfläche lassen. 600 dpi einstellen und **Scannen** anklicken. Ein Scan verwendet die vom Backend voreingestellte Fläche.
+2. Fotos mit Abstand voneinander auf die Glasfläche legen; sie dürfen auch am Glasrand liegen. Den Deckel schließen, möglichst etwas sichtbare Hintergrundfläche lassen. 600 dpi einstellen und **Scannen** anklicken. 1200 dpi eignet sich bei Bedarf für eine feinere Kantenabtastung; die Ausgabe kann dann optional direkt auf 600 dpi reduziert werden. Ein Scan verwendet die vom Backend voreingestellte Fläche.
 3. FotoScan zeigt danach das Scanbild samt erkannten Fotobereichen. Gelb markiert die Auswahl. Fehlende Bereiche mit gedrückter linker Maustaste aufziehen; unerwünschte Bereiche auswählen und löschen. Neigung und 90-Grad-Ausgabedrehung lassen sich pro Auswahl ändern.
 4. Zielordner, Dateiformat und Qualität einstellen. Das gemeinsame Aufnahmedatum im Format `T.M.JJJJ` oder `TT.MM.JJJJ` eingeben, z. B. `6.5.2001`. Bleibt das Feld leer, gilt das lokale Datum beim Start des Exports. Bei JPEG wird dieses Datum als DateTimeOriginal gespeichert; `00:00:00` ist der technische Platzhalter für die unbekannte Uhrzeit, damit Programme wie FotoSort das Datum lesen können. Die Dateinamen lauten beispielsweise `Foto_20010506_01.jpg`, `Foto_20010506_02.jpg` usw.
 5. **Fotos speichern** erzeugt einzelne Dateien. Anschließend die nächsten Fotos auflegen und erneut scannen. Der vorherige Scan bleibt bis zum erfolgreichen Laden des nächsten Scans im Speicher, aber nicht automatisch auf der Festplatte.
@@ -58,7 +58,7 @@ Die Nummerierung richtet sich nach den vorhandenen JPG-, JPEG-, PNG-, TIF- und T
 
 ## Hinweise zum ersten Entwicklungsstand
 
-Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für Zuschnitt und Export verwendet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.2 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
+Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für Zuschnitt und Export verwendet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.3 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
 
 Die Geräteoptionen können sich je nach Scanner unterscheiden. Die verbesserte Randerkennung sollte an realen Scanbildern kontrolliert werden.
 

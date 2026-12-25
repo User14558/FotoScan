@@ -51,22 +51,28 @@ fn morphology(src: &[bool], w: usize, h: usize, dilate: bool) -> Vec<bool> {
 }
 
 fn oriented_bounds(points: &[(f32,f32)]) -> Region {
-    // The true photograph edges are approximately straight. Search the orientation
-    // of the smallest enclosing rectangle rather than rotating the whole scan.
     let mut best = (f32::INFINITY, Region::from_rect(0.,0.,0.,0.));
-    for deg in -45..45 {
-        let a = (deg as f32).to_radians();
-        let (s,c) = a.sin_cos();
-        let (mut l,mut r,mut t,mut b) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY,f32::NEG_INFINITY);
+    let mut evaluate=|deg:f32| {
+        let a=deg.to_radians();
+        let (s,c)=a.sin_cos();
+        let (mut l,mut r,mut t,mut b)=(f32::INFINITY,f32::NEG_INFINITY,f32::INFINITY,f32::NEG_INFINITY);
         for &(x,y) in points {
-            let (u,v) = (c*x+s*y,-s*x+c*y);
+            let (u,v)=(c*x+s*y,-s*x+c*y);
             l=l.min(u);r=r.max(u);t=t.min(v);b=b.max(v);
         }
         let area=(r-l)*(b-t);
-        if area < best.0 {
+        if area<best.0 {
             let (u,v)=((l+r)/2.,(t+b)/2.);
             best=(area,Region{cx:c*u-s*v,cy:s*u+c*v,width:r-l+2.,height:b-t+2.,angle:a,turns:0});
         }
+        best.1.angle.to_degrees()
+    };
+    let mut center=0.;
+    for deg in -45..45 {center=evaluate(deg as f32);}
+    // Finer fallback if the original-resolution edge fit has insufficient contrast.
+    for step in [0.1,0.01] {
+        let base=center;
+        for i in -10..=10 {center=evaluate(base+i as f32*step);}
     }
     best.1
 }
@@ -172,6 +178,142 @@ fn remove_edge_strips(img:&RgbImage, bg:[u8;3], mask:&mut [bool]) {
     }
 }
 
+// Measure straight physical edges in original scan coordinates. A candidate
+// must separate a background-like exterior from a contrasting interior.
+fn sample_distance(img:&RgbImage,bg:[u8;3],x:f32,y:f32)->Option<f32> {
+    if x<0.5 || y<0.5 || x>img.width() as f32-0.5 || y>img.height() as f32-0.5 {return None;}
+    Some(color_distance(bilinear(img,x,y).0,bg) as f32)
+}
+fn median(mut values:Vec<f32>)->f32 {
+    values.sort_unstable_by(f32::total_cmp);
+    values[values.len()/2]
+}
+#[derive(Clone,Copy,Debug)]
+struct EdgeFit {
+    side:usize, intercept:f32, slope:f32, delta:f32, weight:f32,
+}
+fn fit_edge(img:&RgbImage,r:&Region,bg:[u8;3],side:usize,band:f32)->Option<EdgeFit> {
+    // Sides: top, bottom, left, right. The tangent always runs in the
+    // positive local x (horizontal) or y (vertical) direction.
+    let horizontal=side<2;
+    let sign=if side%2==0 {-1.} else {1.};
+    let (length,half)=if horizontal {(r.width,r.height*0.5)} else {(r.height,r.width*0.5)};
+    let n=((length*0.76/4.) as usize).clamp(12,120);
+    let mut points=Vec::new();
+    let radius=band.ceil() as i32;
+    for i in 0..n {
+        let t=length*0.76*((i as f32+0.5)/n as f32-0.5);
+        let sample=|d:f32| {
+            let normal=sign*(half+d);
+            let xy=if horizontal {r.transform(t,normal)} else {r.transform(normal,t)};
+            sample_distance(img,bg,xy.0,xy.1)
+        };
+        // At a clipped edge there is no visible background beyond the
+        // photograph. Do not fit the scanner border as if it were a photo.
+        let mut profile=Vec::with_capacity((2*radius+5) as usize);
+        for d in -radius-2..=radius+2 {profile.push(sample(d as f32));}
+        let mut best=None::<(f32,i32)>;
+        let mut scores=vec![None; (2*radius+1) as usize];
+        for d in -radius..=radius {
+            let j=(d+radius+2) as usize;
+            if let (Some(a),Some(b),Some(c),Some(e))=(profile[j-2],profile[j-1],profile[j+1],profile[j+2]) {
+                let inside=(a+b)*0.5;
+                let outside=(c+e)*0.5;
+                let contrast=inside-outside;
+                if outside<=28. && inside>=29. && contrast>=15. {
+                    let score=contrast-0.35*(d.abs() as f32);
+                    scores[(d+radius) as usize]=Some(score);
+                    if best.map_or(true,|(v,_)|score>v) {best=Some((score,d));}
+                }
+            }
+        }
+        if let Some((score,d))=best {
+            // Fit a parabola to the peak of the edge response for
+            // subpixel localization, not a whole-pixel edge coordinate.
+            let k=(d+radius) as usize;
+            let shift=if k>0 && k+1<scores.len() {
+                if let (Some(a),Some(b))=(scores[k-1],scores[k+1]) {
+                    let den=a-2.*score+b;
+                    if den < -0.001 {(0.5*(a-b)/den).clamp(-0.5,0.5)} else {0.}
+                } else {0.}
+            } else {0.};
+            points.push((t,sign*(half+d as f32+shift)));
+        }
+    }
+    if points.len()<8 || points.len()*3<n {return None;}
+    // Robust long-baseline median slope, then least squares on inliers.
+    // The median ignores isolated misleading gradients within the image.
+    let mut slopes=Vec::new();
+    for i in 0..points.len() {
+        for j in i+1..points.len() {
+            let dt=points[j].0-points[i].0;
+            if dt>length*0.25 {slopes.push((points[j].1-points[i].1)/dt);}
+        }
+    }
+    if slopes.is_empty(){return None;}
+    let slope=median(slopes);
+    let intercept=median(points.iter().map(|&(t,v)|v-slope*t).collect());
+    let residual=|t:f32,v:f32|(v-intercept-slope*t).abs();
+    let mad=median(points.iter().map(|&(t,v)|residual(t,v)).collect());
+    let tol=(mad*3.5).clamp(1.5,3.5);
+    let inliers:Vec<_>=points.iter().copied().filter(|&(t,v)|residual(t,v)<=tol).collect();
+    if inliers.len()<8 || inliers.len()*5<points.len()*3 || inliers.len()*3<n {return None;}
+    let span=inliers.last()?.0-inliers.first()?.0;
+    if span<length*0.4 {return None;}
+    let count=inliers.len() as f64;
+    let mt=inliers.iter().map(|p|p.0 as f64).sum::<f64>()/count;
+    let mv=inliers.iter().map(|p|p.1 as f64).sum::<f64>()/count;
+    let var=inliers.iter().map(|p|(p.0 as f64-mt).powi(2)).sum::<f64>();
+    if var<=0. {return None;}
+    let slope=(inliers.iter().map(|p|(p.0 as f64-mt)*(p.1 as f64-mv)).sum::<f64>()/var) as f32;
+    let intercept=mv as f32-slope*mt as f32;
+    let delta=if horizontal {slope.atan()} else {-slope.atan()};
+    if delta.abs()>2.0_f32.to_radians() {return None;}
+    Some(EdgeFit{side,intercept,slope,delta,weight:var as f32})
+}
+
+fn refine_edges(img:&RgbImage,r:&mut Region,bg:[u8;3],scale:f32) {
+    // Include the coarse mask's padding, rounding and downsampling error.
+    let band=(scale*4.+r.width.max(r.height)*0.004).clamp(5.,80.);
+    let fits:Vec<_>=(0..4).filter_map(|side|fit_edge(img,r,bg,side,band)).collect();
+    if !fits.is_empty() {
+        // Select the strongest mutually consistent group, favoring long
+        // edges. A clipped or visually ambiguous edge cannot outvote them.
+        let tolerance=0.15_f32.to_radians();
+        let support=|f:&EdgeFit|fits.iter().filter(|g|(f.delta-g.delta).abs()<=tolerance).map(|g|g.weight).sum::<f32>();
+        let best=fits.iter().max_by(|a,b|support(a).total_cmp(&support(b))).unwrap();
+        let agreed:Vec<_>=fits.iter().filter(|f|(f.delta-best.delta).abs()<=tolerance).collect();
+        let weight=agreed.iter().map(|f|f.weight).sum::<f32>();
+        let delta=agreed.iter().map(|f|f.delta*f.weight).sum::<f32>()/weight;
+        let angle=((r.angle+delta).to_degrees()*100.).round()/100.;
+        let actual_delta=angle.to_radians()-r.angle;
+        let (s,c)=actual_delta.sin_cos();
+        // Keep the coarse boundary when no real edge can be confirmed.
+        // Where a consistent edge is measured, set the exact side position.
+        let mut bounds=[-r.height/2.,r.height/2.,-r.width/2.,r.width/2.];
+        for f in agreed {
+            let residual_slope=if f.side<2 {c*f.slope-s} else {c*f.slope+s};
+            if residual_slope.abs()<=tolerance {bounds[f.side]=c*f.intercept;}
+        }
+        if bounds[1]-bounds[0]>1. && bounds[3]-bounds[2]>1. {
+            let u=(bounds[2]+bounds[3])*0.5;
+            let v=(bounds[0]+bounds[1])*0.5;
+            let (cx,cy)=r.transform(c*u-s*v,s*u+c*v);
+            r.cx=cx;r.cy=cy;r.width=bounds[3]-bounds[2];r.height=bounds[1]-bounds[0];
+            r.angle=angle.to_radians();
+        }
+    }
+    // Normalize to the same hundredth-degree resolution as the editor.
+    r.angle=((r.angle.to_degrees()*100.).round()/100.).to_radians();
+    if r.angle.abs()<0.00001 {
+        let (w,h)=(img.width() as f32,img.height() as f32);
+        *r=Region::from_rect((r.cx-r.width/2.).round().clamp(0.,w),
+            (r.cy-r.height/2.).round().clamp(0.,h),
+            (r.cx+r.width/2.).round().clamp(0.,w),
+            (r.cy+r.height/2.).round().clamp(0.,h));
+    }
+}
+
 pub fn detect(full: &RgbImage) -> Vec<Region> {
     let (fw,fh)=full.dimensions();
     if fw<8 || fh<8 { return Vec::new(); }
@@ -224,6 +366,7 @@ pub fn detect(full: &RgbImage) -> Vec<Region> {
         let sy=fh as f32/h as f32;
         r.cx*=sx;r.cy*=sy;
         r.width*=sx;r.height*=sy;
+        refine_edges(full,&mut r,bg,sx.max(sy));
         result.push(r);
     }
     result.sort_by(|a,b| {
@@ -252,10 +395,75 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
             .round().clamp(0.,255.) as u8
     }))
 }
-pub fn crop(img: &RgbImage,r:&Region) -> RgbImage {
-    let (w,h)=(r.width.round().max(1.) as u32,r.height.round().max(1.) as u32);
-    // Exact integer crops are lossless; tilted crops need one interpolation.
-    let out=if r.angle.abs()<0.00001
+// Separable Lanczos3 filter. A table of fractional phases avoids computing
+// trigonometric functions for every output pixel. The wider kernel when
+// halving the resolution also provides the necessary anti-aliasing low-pass.
+const PHASES:usize=2048;
+struct Lanczos {
+    radius:i32,
+    weights:Vec<[f32;12]>,
+}
+impl Lanczos {
+    fn new(half_resolution:bool)->Self {
+        let scale=if half_resolution {2.} else {1.};
+        let radius=if half_resolution {6} else {3};
+        let sinc=|x:f32| {if x.abs()<1e-6 {1.} else {let a=x*std::f32::consts::PI; a.sin()/a}};
+        let mut weights=Vec::with_capacity(PHASES);
+        for phase in 0..PHASES {
+            let frac=phase as f32/PHASES as f32;
+            let mut kernel=[0.;12];
+            for j in 0..2*radius {
+                let x=(j as f32-radius as f32+1.-frac)/scale;
+                kernel[j as usize]=if x.abs()<3. {sinc(x)*sinc(x/3.)} else {0.};
+            }
+            let sum=kernel.iter().sum::<f32>();
+            for v in &mut kernel {*v/=sum;}
+            weights.push(kernel);
+        }
+        Self{radius,weights}
+    }
+    fn axis(&self,pos:f32,limit:u32)->([usize;12],&[f32;12]) {
+        let floor=pos.floor();
+        let phase=((pos-floor)*PHASES as f32).round() as usize;
+        let (base,phase)=if phase==PHASES {(floor as i32+1,0)}else{(floor as i32,phase)};
+        let mut indices=[0;12];
+        for j in 0..self.radius*2 {
+            indices[j as usize]=(base-self.radius+1+j).clamp(0,limit as i32-1) as usize;
+        }
+        (indices,&self.weights[phase])
+    }
+    fn sample(&self,img:&RgbImage,x:f32,y:f32)->[u8;3] {
+        let (w,h)=img.dimensions();
+        if x<0. || y<0. || x>w as f32 || y>h as f32 {return [255;3];}
+        let (xs,wx)=self.axis(x-0.5,w);
+        let (ys,wy)=self.axis(y-0.5,h);
+        let taps=(self.radius*2) as usize;
+        let src=img.as_raw();
+        let mut color=[0.;3];
+        for j in 0..taps {
+            let mut row=[0.;3];
+            let base=ys[j]*w as usize*3;
+            for i in 0..taps {
+                let offset=base+xs[i]*3;
+                let weight=wx[i];
+                row[0]+=src[offset] as f32*weight;
+                row[1]+=src[offset+1] as f32*weight;
+                row[2]+=src[offset+2] as f32*weight;
+            }
+            for k in 0..3 {color[k]+=row[k]*wy[j];}
+        }
+        color.map(|v|v.round().clamp(0.,255.) as u8)
+    }
+}
+pub fn crop(img:&RgbImage,r:&Region)->RgbImage {
+    crop_scaled(img,r,false)
+}
+pub fn crop_scaled(img:&RgbImage,r:&Region,half_resolution:bool)->RgbImage {
+    let factor=if half_resolution {0.5} else {1.};
+    let (w,h)=((r.width*factor).round().max(1.) as u32,(r.height*factor).round().max(1.) as u32);
+    // Exact integer crops are lossless; tilted crops and scaled crops use
+    // the same single-pass inverse mapping with Lanczos3.
+    let out=if !half_resolution && r.angle.abs()<0.00001
         && r.cx-r.width/2.>=0. && r.cy-r.height/2.>=0.
         && (r.cx-r.width/2.).round() as u32+w<=img.width()
         && (r.cy-r.height/2.).round() as u32+h<=img.height()
@@ -263,12 +471,28 @@ pub fn crop(img: &RgbImage,r:&Region) -> RgbImage {
         image::imageops::crop_imm(img,(r.cx-r.width/2.).round() as u32,(r.cy-r.height/2.).round() as u32,w,h).to_image()
     }else{
         let mut out=RgbImage::new(w,h);
+        let filter=Lanczos::new(half_resolution);
         let (s,c)=r.angle.sin_cos();
-        for (x,y,p) in out.enumerate_pixels_mut() {
-            let u=(x as f32+0.5)/w as f32*r.width-r.width/2.;
-            let v=(y as f32+0.5)/h as f32*r.height-r.height/2.;
-            *p=bilinear(img,r.cx+c*u-s*v,r.cy+s*u+c*v);
-        }
+        // Parallelize only independent output rows, sharing the scan and
+        // kernel table read-only. No full-size intermediate rotated image.
+        let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).min(8);
+        let stride=w as usize*3;
+        let rows_per_worker=(h as usize).div_ceil(workers);
+        let data:&mut [u8]=out.as_mut();
+        std::thread::scope(|scope| {
+            for (chunk,rows) in data.chunks_mut(rows_per_worker*stride).enumerate() {
+                let filter=&filter;
+                scope.spawn(move || {
+                    for (i,p) in rows.chunks_exact_mut(3).enumerate() {
+                        let x=i%w as usize;
+                        let y=chunk*rows_per_worker+i/w as usize;
+                        let u=(x as f32+0.5)/w as f32*r.width-r.width/2.;
+                        let v=(y as f32+0.5)/h as f32*r.height-r.height/2.;
+                        p.copy_from_slice(&filter.sample(img,r.cx+c*u-s*v,r.cy+s*u+c*v));
+                    }
+                });
+            }
+        });
         out
     };
     match r.turns%4 {1=>image::imageops::rotate90(&out),2=>image::imageops::rotate180(&out),3=>image::imageops::rotate270(&out),_=>out}
@@ -325,6 +549,49 @@ mod tests {
         assert_eq!(regs.len(),1,"{regs:?}");
         assert!(regs[0].corners()[0].0.abs()<1. && regs[0].corners()[0].1.abs()<1.,"{:?}",regs[0]);
         assert!((regs[0].width-420.).abs()<4. && (regs[0].height-300.).abs()<4.);
+    }
+    #[test]
+    fn original_resolution_recovers_fractional_angles() {
+        for deg in [0.37_f32,-2.64,8.19] {
+            let r=Region{cx:1100.,cy:850.,width:1500.,height:950.,angle:deg.to_radians(),turns:0};
+            let img=RgbImage::from_fn(2200,1700,|x,y|{
+                // Simulate antialiased optical edges and patterned interior.
+                let (s,c)=r.angle.sin_cos();
+                let (dx,dy)=(x as f32+0.5-r.cx,y as f32+0.5-r.cy);
+                let u=c*dx+s*dy;let v=-s*dx+c*dy;
+                let opacity=(0.5+(r.width*0.5-u.abs()).min(r.height*0.5-v.abs())).clamp(0.,1.);
+                let ink=if (x/29+y/37)%2==0 {[64.,108.,136.]}else{[150.,76.,94.]};
+                Rgb(ink.map(|p|(248.*(1.-opacity)+p*opacity).round() as u8))
+            });
+            let regs=detect(&img);
+            assert_eq!(regs.len(),1,"{regs:?}");
+            let actual=&regs[0];
+            assert!((actual.angle.to_degrees()-deg).abs()<=0.03,"target {deg}, {actual:?}");
+            assert!((actual.width-r.width).abs()<4. && (actual.height-r.height).abs()<4.,"{actual:?}");
+        }
+    }
+    #[test]
+    fn lanczos_preserves_pixel_centres_and_flat_colors() {
+        let img=RgbImage::from_fn(40,40,|x,y|Rgb([x as u8*3,y as u8*3,87]));
+        let filter=Lanczos::new(false);
+        for (x,y) in [(0,0),(7,5),(21,19),(39,39)] {
+            assert_eq!(filter.sample(&img,x as f32+0.5,y as f32+0.5),img.get_pixel(x,y).0);
+        }
+        let flat=RgbImage::from_pixel(100,100,Rgb([23,111,205]));
+        let r=Region{cx:50.,cy:50.,width:60.,height:40.,angle:0.123,turns:0};
+        for half in [false,true] {
+            let out=crop_scaled(&flat,&r,half);
+            assert_eq!(out.dimensions(),if half {(30,20)}else{(60,40)});
+            assert!(out.pixels().all(|p|p.0==[23,111,205]));
+        }
+    }
+    #[test]
+    fn half_resolution_antialiases_checkerboard() {
+        let img=RgbImage::from_fn(100,100,|x,y|Rgb([if (x+y)%2==0 {0}else{255};3]));
+        let r=Region::from_rect(10.,10.,90.,90.);
+        let out=crop_scaled(&img,&r,true);
+        assert_eq!(out.dimensions(),(40,40));
+        assert!(out.pixels().all(|p|(126..=129).contains(&p[0])));
     }
     #[test]
     fn white_is_empty() {

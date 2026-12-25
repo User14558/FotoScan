@@ -91,6 +91,7 @@ struct Ui {
     browse:gtk::Button,
     format:gtk::ComboBoxText,
     quality:gtk::ComboBoxText,
+    half_resolution:gtk::CheckButton,
     prefix:gtk::Entry,
     date:gtk::Entry,
     export_button:gtk::Button,
@@ -153,7 +154,7 @@ impl Ui {
         let controls=gtk::Box::new(gtk::Orientation::Horizontal,6);
         let delete=button("Auswahl löschen");let clear=button("Alle löschen");
         controls.append(&delete);controls.append(&clear);sidebar.append(&controls);
-        let angle=gtk::SpinButton::with_range(-90.,90.,0.25);angle.set_digits(2);
+        let angle=gtk::SpinButton::with_range(-90.,90.,0.01);angle.set_digits(2);
         row(&sidebar,"Neigung des ausgewählten Bereichs (°)",&angle);
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,6);
         let rotate_left=button("↶ 90°");let rotate_right=button("↷ 90°");
@@ -171,6 +172,10 @@ impl Ui {
         for q in (50..=100).step_by(5) {qualities.append(Some(&q.to_string()),&format!("{q} %"));}
         if !qualities.set_active_id(Some(&cfg.quality.to_string())) {qualities.set_active_id(Some("95"));}
         row(&sidebar,"JPEG-Qualität",&qualities);
+        let half_resolution=gtk::CheckButton::with_label("1200-dpi-Scan mit 600 dpi speichern");
+        half_resolution.set_active(cfg.half_resolution);
+        half_resolution.set_tooltip_text(Some("Nur für einen mit 1200 dpi aufgenommenen Scan. Geraderichten und Verkleinern erfolgen in einem Lanczos3-Schritt."));
+        sidebar.append(&half_resolution);
         let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);row(&sidebar,"Dateiname / Präfix",&prefix);
         let date=gtk::Entry::new();date.set_placeholder_text(Some("z. B. 6.5.2001; leer = heute"));
         date.set_tooltip_text(Some("T.M.JJJJ oder TT.MM.JJJJ. Ohne Eingabe wird das heutige lokale Datum verwendet. Bei JPEG wird es auch in EXIF geschrieben (Uhrzeit als technischer Platzhalter 00:00:00)."));
@@ -186,7 +191,7 @@ impl Ui {
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
             window,canvas,device,refresh,resolution,scan,open,cancel_button,detect,whole,delete,clear,
-            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,prefix,date,export_button,
+            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,half_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
             changing_angle:Cell::new(false),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
@@ -205,7 +210,7 @@ impl Ui {
     fn settings(&self)->Settings {
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
             dpi:self.dpi(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
-            prefix:self.prefix.text().to_string()}
+            prefix:self.prefix.text().to_string(),half_resolution:self.half_resolution.is_active()}
     }
     fn save_settings(&self) {
         if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
@@ -224,6 +229,7 @@ impl Ui {
         self.rotate_right.set_sensitive(!busy&&selected.is_some());self.angle.set_sensitive(!busy&&selected.is_some());
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality.set_sensitive(!busy&&self.format()=="jpg");
+        self.half_resolution.set_sensitive(!busy&&self.view.borrow().dpi==Some(1200));
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(!busy&&n>0);
         self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
         self.changing_angle.set(true);
@@ -329,7 +335,7 @@ impl Ui {
             Err(e)=>{self.status.set_text(&e);return;}
         };
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
-            format,quality:self.quality(),date,dpi};
+            format,quality:self.quality(),date,dpi,half_resolution:self.half_resolution.is_active()&&dpi==Some(1200)};
         if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
         self.save_settings();self.begin("Fotos werden gespeichert …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();

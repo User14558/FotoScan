@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub struct Settings {
     pub device: String,
     pub dpi: u32,
+    pub scan_area: String,
     pub quality: u8,
     pub output_dpi: u32,
     pub trim_mm: f64,
@@ -20,6 +21,7 @@ impl Default for Settings {
         Self {
             device: String::new(),
             dpi: 600,
+            scan_area: "full".into(),
             quality: 95,
             output_dpi: 600,
             trim_mm: 0.20,
@@ -64,6 +66,7 @@ mod tests {
     fn old_settings_keep_existing_values_and_get_new_defaults() {
         let cfg:Settings=serde_json::from_str(r#"{"device":"pixma:scanner","dpi":1200,"quality":90,"half_resolution":true,"prefix":"Scan"}"#).unwrap();
         assert_eq!(cfg.dpi,1200);
+        assert_eq!(cfg.scan_area,"full");
         assert_eq!(cfg.output_dpi,600);
         assert_eq!(cfg.trim_mm,0.20);
         assert_eq!(cfg.trim_px,0.);
@@ -73,9 +76,10 @@ mod tests {
     }
     #[test]
     fn settings_round_trip_stores_both_resolutions_and_last_date() {
-        let cfg=Settings {dpi:1200,output_dpi:300,trim_mm:-0.35,trim_px:4.,date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings {dpi:1200,scan_area:"half".into(),output_dpi:300,trim_mm:-0.35,trim_px:4.,date:"06.05.2001".into(),..Settings::default()};
         let decoded:Settings=serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(decoded.dpi,1200);
+        assert_eq!(decoded.scan_area,"half");
         assert_eq!(decoded.output_dpi,300);
         assert_eq!(decoded.trim_mm,-0.35);
         assert_eq!(decoded.trim_px,4.);

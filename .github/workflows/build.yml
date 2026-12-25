@@ -21,6 +21,13 @@ jobs:
         run: rustup update stable
       - name: Tests
         run: cargo +stable test --release
+      - name: SANE virtual scanner area test
+        run: |
+          config=$(mktemp -d)
+          printf 'test\n' > "$config/dll.conf"
+          if [ -f /etc/sane.d/test.conf ]; then cp /etc/sane.d/test.conf "$config/"; fi
+          SANE_CONFIG_DIR="$config" cargo +stable test --release sane_virtual_scan_area -- --ignored --nocapture
+          rm -rf "$config"
       - name: GUI interaction test
         run: GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a cargo +stable test --release gui_controls_date_and_resolution -- --ignored
       - name: Build

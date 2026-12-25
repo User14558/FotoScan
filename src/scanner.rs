@@ -170,34 +170,161 @@ fn parse_resolutions(text:&str,preferred:u32)->Vec<u32>{
     Vec::new()
 }
 
-pub fn resolutions(device:&str,preferred:u32,cancel:&AtomicBool)->Result<Vec<u32>,String>{
+/// Physical scan area, relative to the scanner's own top-left origin.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum ScanArea {
+    #[default]
+    Full,
+    Half,
+    Quarter,
+}
+impl ScanArea {
+    pub fn from_id(id:&str)->Self{match id{"half"=>Self::Half,"quarter"=>Self::Quarter,_=>Self::Full}}
+    pub fn id(self)->&'static str{match self{Self::Full=>"full",Self::Half=>"half",Self::Quarter=>"quarter"}}
+    fn fractions(self)->(f64,f64){match self{Self::Full=>(1.,1.),Self::Half=>(1.,0.5),Self::Quarter=>(0.5,0.5)}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum GeometryUnit{Mm,Pixels}
+#[derive(Clone,Copy,Debug)]
+struct Range{
+    min:f64,
+    max:f64,
+    step:f64,
+    unit:GeometryUnit,
+}
+impl Range {
+    fn nearest(self,value:f64)->f64{
+        let value=value.clamp(self.min,self.max);
+        if self.step>0. {
+            let last=((self.max-self.min)/self.step+1e-5).floor();
+            let index=((value-self.min)/self.step).round().clamp(0.,last.max(0.));
+            (self.min+index*self.step).clamp(self.min,self.max)
+        }else{value}
+    }
+}
+#[derive(Clone,Copy,Debug)]
+pub struct Geometry{left:Range,top:Range,right:Range,bottom:Range}
+impl Geometry {
+    fn size(self,area:ScanArea)->(f64,f64){
+        let (fx,fy)=area.fractions();
+        let x=self.left.min;let y=self.top.min;
+        let width=(self.right.max-x)*fx;let height=(self.bottom.max-y)*fy;
+        // The constraints are for bottom-right coordinates; scanimage's
+        // -x/-y switches expect distances from the selected top-left.
+        (self.right.nearest(x+width)-x,self.bottom.nearest(y+height)-y)
+    }
+    fn args(self,area:ScanArea)->Result<Vec<String>,String>{
+        let (width,height)=self.size(area);
+        if width<=0.||height<=0.{
+            return Err("Der gewählte Scanbereich kann vom Scanner nicht eingestellt werden.".into());
+        }
+        let number=|n:f64|{
+            // No unit suffix: scanimage interprets its own option's native unit.
+            let s=format!("{n:.6}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        Ok(vec!["-l".into(),number(self.left.min),"-t".into(),number(self.top.min),
+            "-x".into(),number(width),"-y".into(),number(height)])
+    }
+    pub fn description(self,area:ScanArea)->String{
+        let (w,h)=self.size(area);
+        let unit=match self.right.unit{GeometryUnit::Mm=>"mm",GeometryUnit::Pixels=>"px"};
+        format!("{w:.1} × {h:.1} {unit}").replace('.',",")
+    }
+}
+
+// scanimage prints geometry as native numeric ranges, e.g.
+// -l 0..216mm [0], -t 0..297mm [0], -x 0..216mm [216].
+// Never guess dimensions from a scanner model, paper size, or defaults.
+pub(crate) fn parse_geometry(help:&str)->Option<Geometry>{
+    fn range(help:&str,option:&str)->Option<Range>{
+        for line in help.lines(){
+            let Some(rest)=line.trim_start().strip_prefix(option)else{continue;};
+            if !rest.starts_with(char::is_whitespace)||rest.contains("[inactive]"){continue;}
+            let spec=rest.split(['[','(']).next()?.trim();
+            let (spec,unit)=if let Some(s)=spec.strip_suffix("mm"){(s,GeometryUnit::Mm)}
+                else if let Some(s)=spec.strip_suffix("pel").or_else(||spec.strip_suffix("px")).or_else(||spec.strip_suffix("pixel")){(s,GeometryUnit::Pixels)}
+                else{continue;};
+            let (lo,hi)=spec.split_once("..")?;
+            let min=lo.trim().parse::<f64>().ok()?;
+            let max=hi.trim().parse::<f64>().ok()?;
+            let step=rest.split_once("in steps of ").and_then(|(_,s)|s.split(')').next())
+                .map(|s|s.trim().parse::<f64>().ok()).unwrap_or(Some(0.))?;
+            if !min.is_finite()||!max.is_finite()||!step.is_finite()||max<min||step<0.{continue;}
+            return Some(Range{min,max,step,unit});
+        }
+        None
+    }
+    let left=range(help,"-l")?;let top=range(help,"-t")?;
+    let right=range(help,"-x")?;let bottom=range(help,"-y")?;
+    if left.unit!=right.unit||top.unit!=right.unit||bottom.unit!=right.unit
+        ||right.max<=left.min||bottom.max<=top.min{return None;}
+    let geometry=Geometry{left,top,right,bottom};
+    // Only advertise all area choices if the driver supports a useful quarter.
+    let (w,h)=geometry.size(ScanArea::Quarter);
+    let (full_w,full_h)=geometry.size(ScanArea::Full);
+    if w<=0.||h<=0.||w>=full_w||h>=full_h{return None;}
+    Some(geometry)
+}
+
+#[derive(Debug)]
+pub struct Capabilities{
+    pub resolutions:Vec<u32>,
+    pub geometry:Option<Geometry>,
+}
+
+fn help_options(device:&str,dpi:Option<u32>,cancel:&AtomicBool)->Result<String,String>{
     let mut out=tempfile::tempfile().map_err(|e|e.to_string())?;
     let mut err=tempfile::tempfile().map_err(|e|e.to_string())?;
-    let mut child=Command::new("scanimage")
-        .args(["-d",device,"--mode","Color","--help"])
+    let mut command=Command::new("scanimage");
+    command.args(["-d",device,"--mode","Color"]);
+    if let Some(dpi)=dpi{command.args(["--resolution",&dpi.to_string()]);}
+    let mut child=command.arg("--help")
         .env("LC_ALL","C").stdin(Stdio::null())
         .stdout(Stdio::from(out.try_clone().map_err(|e|e.to_string())?))
         .stderr(Stdio::from(err.try_clone().map_err(|e|e.to_string())?))
-        .spawn().map_err(|e|format!("Scanner-Auflösungen konnten nicht abgefragt werden: {e}"))?;
+        .spawn().map_err(|e|format!("Scanner-Eigenschaften konnten nicht abgefragt werden: {e}"))?;
     let status=wait(&mut child,cancel,Duration::from_secs(60),||{})?;
-    if !status.success(){return Err(format!("Scanner-Auflösungen konnten nicht abgefragt werden: {}",read_text(&mut err).trim()));}
+    if !status.success(){return Err(format!("Scanner-Eigenschaften konnten nicht abgefragt werden: {}",read_text(&mut err).trim()));}
     let mut help=read_text(&mut out);help.push('\n');help.push_str(&read_text(&mut err));
-    let values=parse_resolutions(&help,preferred);
-    if values.is_empty(){Err("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen. Bitte Scanner erneut suchen.".into())}else{Ok(values)}
+    Ok(help)
+}
+
+pub fn capabilities(device:&str,preferred:u32,cancel:&AtomicBool)->Result<Capabilities,String>{
+    let help=help_options(device,None,cancel)?;
+    let resolutions=parse_resolutions(&help,preferred);
+    if resolutions.is_empty(){return Err("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen. Bitte Scanner erneut suchen.".into());}
+    Ok(Capabilities{resolutions,geometry:parse_geometry(&help)})
+}
+
+fn area_arguments(geometry:Option<Geometry>,area:ScanArea)->Result<Vec<String>,String>{
+    match (geometry,area){
+        (Some(g),area)=>g.args(area),
+        (None,ScanArea::Full)=>Ok(Vec::new()),
+        (None,_)=>Err("Der Scanner meldet bei dieser Auflösung keinen einstellbaren Scanbereich. Bitte Voll oder eine andere Scanauflösung wählen.".into()),
+    }
 }
 
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
 pub fn scan(
     device: &str,
     dpi: u32,
+    area: ScanArea,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f64),
 ) -> Result<RgbImage, String> {
+    // Capabilities can change with resolution (especially pixel-based
+    // geometry). Refresh the actual limits before sending scan commands.
+    let help=help_options(device,Some(dpi),cancel)?;
+    let geometry=parse_geometry(&help);
+    let area_args=area_arguments(geometry,area)?;
+    if cancel.load(Ordering::Acquire){return Err("Scan abgebrochen.".into());}
     let data = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let log = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let mut read_log = File::open(log.path()).map_err(|e| e.to_string())?;
     let mut child = Command::new("scanimage")
         .args(["-d", device, "--format=pnm", "--mode", "Color", "--resolution", &dpi.to_string(), "--progress"])
+        .args(&area_args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::from(data.reopen().map_err(|e| e.to_string())?))
@@ -262,6 +389,44 @@ mod tests {
         assert!(parse_resolutions("  --resolution 75|bad|600dpi [300]",600).is_empty());
         assert!(parse_resolutions("  --resolution 300dpi [inactive]",600).is_empty());
         assert!(parse_resolutions("  --x-resolution 300dpi [300]",600).is_empty());
+    }
+    #[test]
+    fn scan_area_uses_maximum_not_default_dimensions(){
+        let help="  -l 0..216mm [0]\n  -t 0..297mm [0]\n  -x 0..216mm [100]\n  -y 0..297mm [150]";
+        let g=parse_geometry(help).unwrap();
+        assert_eq!(g.size(ScanArea::Full),(216.,297.));
+        assert_eq!(g.size(ScanArea::Half),(216.,148.5));
+        assert_eq!(g.size(ScanArea::Quarter),(108.,148.5));
+        assert_eq!(g.args(ScanArea::Quarter).unwrap(),["-l","0","-t","0","-x","108","-y","148.5"]);
+    }
+    #[test]
+    fn scan_area_handles_nonzero_origins_steps_and_unsupported_geometry(){
+        let help="  -l 2..220mm [3]\n  -t 4..304mm [9]\n  -x 0..220mm (in steps of 2) [120]\n  -y 0..304mm (in steps of 2) [150]";
+        let g=parse_geometry(help).unwrap();
+        assert_eq!(g.size(ScanArea::Full),(218.,300.));
+        assert_eq!(g.size(ScanArea::Half),(218.,150.));
+        assert_eq!(g.size(ScanArea::Quarter),(110.,150.));
+        assert_eq!(g.args(ScanArea::Half).unwrap(),["-l","2","-t","4","-x","218","-y","150"]);
+        assert!(parse_geometry(&help.replace("[150]","[inactive]")).is_none());
+        assert!(area_arguments(None,ScanArea::Full).unwrap().is_empty());
+        assert!(area_arguments(None,ScanArea::Quarter).is_err());
+        let px=parse_geometry(" -l 0..800pel [0]\n -t 0..1200pel [0]\n -x 0..800pel [800]\n -y 0..1200pel [1200]").unwrap();
+        assert_eq!(px.size(ScanArea::Quarter),(400.,600.));
+    }
+    #[test]
+    #[ignore="requires the SANE virtual test backend"]
+    fn sane_virtual_scan_area(){
+        let cancel=AtomicBool::new(false);
+        let caps=capabilities("test:0",50,&cancel).unwrap();
+        assert!(caps.geometry.is_some(),"missing geometry: {:?}",caps);
+        let dpi=*caps.resolutions.iter().min_by_key(|&&d|d.abs_diff(50)).unwrap();
+        let full=scan("test:0",dpi,ScanArea::Full,&cancel,|_|{}).unwrap();
+        let half=scan("test:0",dpi,ScanArea::Half,&cancel,|_|{}).unwrap();
+        let quarter=scan("test:0",dpi,ScanArea::Quarter,&cancel,|_|{}).unwrap();
+        assert_eq!(full.width(),half.width());
+        assert!(full.height().abs_diff(half.height()*2)<=2);
+        assert!(full.width().abs_diff(quarter.width()*2)<=2);
+        assert!(full.height().abs_diff(quarter.height()*2)<=2);
     }
     fn record(id:&str,make:&str,model:&str)->String{
         format!("{DEVICE_BEGIN}{id}\t{make}\t{model}{DEVICE_END}\n")

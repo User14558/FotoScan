@@ -18,7 +18,7 @@ use std::{
 
 enum Message {
     Devices(Vec<scanner::Device>),
-    Resolutions(String,Result<Vec<u32>,String>),
+    Capabilities(String,Result<scanner::Capabilities,String>),
     Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
     Regions(Vec<Region>),
     Status(String),
@@ -78,6 +78,10 @@ struct Ui {
     device:gtk::ComboBoxText,
     refresh:gtk::Button,
     resolution:gtk::ComboBoxText,
+    scan_area:gtk::ComboBoxText,
+    scan_geometry:Cell<Option<scanner::Geometry>>,
+    preferred_scan_area:Cell<scanner::ScanArea>,
+    changing_scan_area:Cell<bool>,
     scan:gtk::Button,
     open:gtk::Button,
     cancel_button:gtk::Button,
@@ -162,10 +166,13 @@ impl Ui {
         let refresh=button("Scanner suchen");
         let resolution=gtk::ComboBoxText::new();
         resolution.set_tooltip_text(Some("Vom gewählten Scanner gemeldete Farbscan-Auflösungen. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
+        let scan_area=combo(&[("full","Voll")],"full");
+        let preferred_scan_area=scanner::ScanArea::from_id(&cfg.scan_area);
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let open=button("Bild öffnen");
         let cancel_button=button("Abbrechen");
         top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&label("Scanauflösung"));top.append(&resolution);
+        top.append(&label("Scanbereich"));top.append(&scan_area);
         top.append(&scan);top.append(&open);top.append(&cancel_button);root.append(&top);
 
         let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -240,7 +247,7 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan,open,cancel_button,detect,whole,delete,clear,
+            window,canvas,device,refresh,resolution,scan_area,scan_geometry:Cell::new(None),preferred_scan_area:Cell::new(preferred_scan_area),changing_scan_area:Cell::new(false),scan,open,cancel_button,detect,whole,delete,clear,
             rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
             changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_trim_mm:Cell::new(trim_mm),saved_trim_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
@@ -262,18 +269,44 @@ impl Ui {
         }
         self.changing_scan_resolution.set(false);
     }
+    fn selected_scan_area(&self)->scanner::ScanArea{
+        self.scan_area.active_id().as_deref().map(scanner::ScanArea::from_id).unwrap_or_default()
+    }
+    fn update_scan_area_tooltip(&self){
+        let text=if let Some(g)=self.scan_geometry.get(){
+            format!("Voll: gesamte Fläche. ½ oben: volle Breite, halbe Höhe. ¼ oben links: halbe Breite und Höhe.\nGewählt: {}. Maximale Fläche: {}.",
+                g.description(self.selected_scan_area()),g.description(scanner::ScanArea::Full))
+        }else{"Der Scanner meldet keinen einstellbaren Scanbereich. Es wird seine Standardfläche verwendet.".into()};
+        self.scan_area.set_tooltip_text(Some(&text));
+    }
+    fn apply_scan_geometry(&self,geometry:Option<scanner::Geometry>){
+        self.scan_geometry.set(geometry);
+        self.changing_scan_area.set(true);
+        self.scan_area.remove_all();
+        self.scan_area.append(Some("full"),"Voll");
+        if geometry.is_some(){
+            self.scan_area.append(Some("half"),"½ – oben");
+            self.scan_area.append(Some("quarter"),"¼ – oben links");
+        }
+        if !self.scan_area.set_active_id(Some(self.preferred_scan_area.get().id())){
+            self.scan_area.set_active(Some(0));
+        }
+        self.changing_scan_area.set(false);
+        self.update_scan_area_tooltip();
+    }
     fn request_resolutions(&self) {
         let Some(id)=self.device.active_id().map(|s|s.to_string())else{
-            self.apply_scan_resolutions(&[]);self.controls();return;
+            self.apply_scan_resolutions(&[]);self.apply_scan_geometry(None);self.controls();return;
         };
         self.saved_device.replace(id.clone());
-        self.begin("Scanauflösungen werden abgefragt …");
+        self.begin("Scanner-Eigenschaften werden abgefragt …");
         self.apply_scan_resolutions(&[]);
+        self.apply_scan_geometry(None);
         self.controls();
         let (tx,cancel,preferred)=(self.tx.clone(),self.cancel.clone(),self.preferred_scan_dpi.get());
         std::thread::spawn(move||{
-            let result=scanner::resolutions(&id,preferred,&cancel);
-            let _=tx.send(Message::Resolutions(id,result));
+            let result=scanner::capabilities(&id,preferred,&cancel);
+            let _=tx.send(Message::Capabilities(id,result));
         });
     }
     fn format(&self)->String {
@@ -285,7 +318,7 @@ impl Ui {
     fn settings(&self)->Settings {
         let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
-            dpi:self.preferred_scan_dpi.get(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
+            dpi:self.preferred_scan_dpi.get(),scan_area:self.preferred_scan_area.get().id().into(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
             prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),trim_mm,trim_px}
     }
     fn save_settings(&self) {
@@ -378,6 +411,7 @@ impl Ui {
             (view.image.is_some(),view.regions.len(),view.selected.and_then(|i|view.regions.get(i).cloned()))
         };
         self.refresh.set_sensitive(!busy);self.device.set_sensitive(!busy);self.resolution.set_sensitive(!busy&&self.scan_dpi().is_some());
+        self.scan_area.set_sensitive(!busy&&self.scan_dpi().is_some()&&self.scan_geometry.get().is_some());
         self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some());self.open.set_sensitive(!busy);
         self.cancel_button.set_sensitive(busy);
         self.detect.set_sensitive(!busy&&img);self.whole.set_sensitive(!busy&&img);self.clear.set_sensitive(!busy&&n>0);
@@ -419,12 +453,13 @@ impl Ui {
         let Some(id)=self.device.active_id().map(|s|s.to_string())else{return;};
         let Some(device)=self.devices.borrow().iter().find(|d|d.id==id).cloned()else{return;};
         let Some(dpi)=self.scan_dpi()else{return;};
+        let area=self.selected_scan_area();
         self.saved_device.replace(id.clone());self.save_settings();
         self.begin("Scan läuft …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
         std::thread::spawn(move|| {
             let digitized=chrono::Local::now().naive_local();
-            let m=match scanner::scan(&id,dpi,&cancel,|p| {let _=tx.send(Message::Progress(p*0.9));}) {
+            let m=match scanner::scan(&id,dpi,area,&cancel,|p| {let _=tx.send(Message::Progress(p*0.9));}) {
                 Ok(img)=>{
                     let _=tx.send(Message::Status("Fotos werden erkannt …".into()));
                     let regions=photos::detect(&img);
@@ -519,21 +554,26 @@ impl Ui {
                 self.devices.replace(devices.clone());
                 if devices.is_empty(){
                     self.apply_scan_resolutions(&[]);
+                    self.apply_scan_geometry(None);
                     self.end("Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.",false);
                 }else{self.request_resolutions();}
             },
-            Message::Resolutions(id,result)=>{
+            Message::Capabilities(id,result)=>{
                 if self.device.active_id().as_deref()!=Some(id.as_str()){
                     self.end("Scanner-Auswahl wurde geändert. Bitte Scanner erneut suchen.",false);
                     return;
                 }
                 match result{
-                    Ok(values)=>{
-                        self.apply_scan_resolutions(&values);
-                        self.end(&format!("{} Scanner gefunden. Maximale Scanauflösung: {} dpi.",self.devices.borrow().len(),values.last().copied().unwrap_or(0)),true);
+                    Ok(caps)=>{
+                        self.apply_scan_resolutions(&caps.resolutions);
+                        self.apply_scan_geometry(caps.geometry);
+                        let area=caps.geometry.map(|g|format!("Maximale Scanfläche: {}.",g.description(scanner::ScanArea::Full)))
+                            .unwrap_or_else(||"Keine einstellbare Scanfläche gemeldet.".into());
+                        self.end(&format!("{} Scanner gefunden. Maximale Scanauflösung: {} dpi. {area}",self.devices.borrow().len(),caps.resolutions.last().copied().unwrap_or(0)),true);
                     }
                     Err(e)=>{
                         self.apply_scan_resolutions(&[]);
+                        self.apply_scan_geometry(None);
                         self.end(&e,false);
                     }
                 }
@@ -631,6 +671,12 @@ impl Ui {
                 u.controls();
             }
         });
+        let u=self.clone();self.scan_area.connect_changed(move|_|{
+            if !u.changing_scan_area.get(){
+                u.preferred_scan_area.set(u.selected_scan_area());
+                u.update_scan_area_tooltip();
+            }
+        });
         let u=self.clone();self.storage_resolution.connect_changed(move|_|{
             if !u.changing_storage_resolution.get(){
                 if let Some(dpi)=u.output_dpi(){u.preferred_output_dpi.set(dpi);}
@@ -713,16 +759,31 @@ mod ui_tests {
         let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan.Test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
-        let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings{dpi:1200,output_dpi:600,scan_area:"quarter".into(),date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg);
         ui.controls();
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());
+        assert!(!ui.scan_area.is_sensitive());
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
+        assert_eq!(ui.settings().scan_area,"quarter");
         ui.apply_scan_resolutions(&[150,300]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(300));
         assert_eq!(ui.output_dpi(),Some(300));
         assert_eq!(ui.settings().dpi,1200);
+        let geometry=scanner::parse_geometry(" -l 0..216mm [0]\n -t 0..297mm [0]\n -x 0..216mm [216]\n -y 0..297mm [297]").unwrap();
+        ui.apply_scan_geometry(Some(geometry));ui.controls();
+        assert!(ui.scan_area.is_sensitive());
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Quarter);
+        assert!(ui.scan_area.set_active_id(Some("half")));
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
+        ui.apply_scan_geometry(None);ui.controls();
+        assert!(!ui.scan_area.is_sensitive());
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
+        assert_eq!(ui.settings().scan_area,"quarter");
+        ui.apply_scan_geometry(Some(geometry));ui.controls();
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Quarter);
         ui.apply_scan_resolutions(&[150,300,600,1200,2400,4800]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(1200));

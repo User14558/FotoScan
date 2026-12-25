@@ -11,6 +11,7 @@ pub struct Options {
     pub quality: u8,
     pub dpi: Option<u32>,
     pub output_dpi: Option<u32>,
+    pub trim_px: f32, // signed edge adjustment in original scan pixels
     pub date: Option<NaiveDate>,
     pub scan_info: Option<ScanInfo>,
 }
@@ -66,6 +67,7 @@ pub fn validate(o:&Options)->Result<(),String> {
     if !["jpg","png","tif"].contains(&o.format.as_str()) {return Err("Unbekanntes Ausgabeformat.".into());}
     if o.date.is_some_and(|date|date>Local::now().date_naive()){return Err("Das Aufnahmedatum darf nicht in der Zukunft liegen.".into());}
     resolution_plan(o.dpi,o.output_dpi)?;
+    if !o.trim_px.is_finite(){return Err("Ungültiger Randbeschnitt.".into());}
     Ok(())
 }
 
@@ -228,7 +230,8 @@ pub fn export(
     for r in regions {
         if cancel.load(Ordering::Acquire) {return Err(format!("Export abgebrochen. {saved} Fotos bereits gespeichert."));}
         let result=(||{
-            let cropped=if reduction>1 {crop_scaled(img,r,reduction)}else{crop(img,r)};
+            let adjusted=r.with_trim(o.trim_px,img.width(),img.height());
+            let cropped=if reduction>1 {crop_scaled(img,&adjusted,reduction)}else{crop(img,&adjusted)};
             let bytes=match o.format.as_str() {
                 "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date),o.scan_info.as_ref())?,
                 "png"|"tif"=>{
@@ -279,7 +282,7 @@ mod tests {
         let scan=ScanInfo{device:crate::scanner::Device{id:"pixma:example".into(),make:"Canon".into(),model:"CanoScan LiDE 400".into()},
             digitized:NaiveDate::from_ymd_opt(2026,12,25).unwrap().and_hms_opt(11,30,42).unwrap()};
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),output_dpi:Some(600),date,scan_info:Some(scan)};
+            quality:95,dpi:Some(600),output_dpi:Some(600),trim_px:0.,date,scan_info:Some(scan)};
         let r=Region::from_rect(0.,0.,32.,32.);
         export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
         for n in 1..=2{
@@ -317,7 +320,7 @@ mod tests {
                 }
                 n+=1;
                 let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-                    quality:95,dpi:Some(input),output_dpi:Some(output),scan_info:None,date};
+                    quality:95,dpi:Some(input),output_dpi:Some(output),trim_px:0.,scan_info:None,date};
                 export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
                 let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{n:02}.jpg"))).unwrap();
                 let reduction=input/output;
@@ -328,6 +331,24 @@ mod tests {
         assert_eq!(resolution_plan(None,None).unwrap(),(1,None));
         assert!(resolution_plan(None,Some(300)).is_err());
         assert!(resolution_plan(Some(600),Some(200)).is_err());
+    }
+    #[test]
+    fn margin_is_applied_before_resolution_reduction() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(160,160,image::Rgb([80,120,160]));
+        let date=parse_date("6.5.2001").unwrap();
+        let r=Region::from_rect(20.,20.,140.,100.);
+        // At 1200 dpi 0.254 mm equals exactly 12 original pixels per edge.
+        let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::trim_pixels(0.254,0.,Some(1200)),scan_info:None,date};
+        export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+        let bytes=std::fs::read(dir.path().join("Foto_20010506_01.jpg")).unwrap();
+        assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(48,28));
+        assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
+        o.trim_px=-12.;
+        export(&img,&[r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+        let bytes=std::fs::read(dir.path().join("Foto_20010506_02.jpg")).unwrap();
+        assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(72,52));
     }
     #[test]
     fn german_date() {
@@ -351,7 +372,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let date=Local::now().date_naive().succ_opt().unwrap();
         let o=Options{folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:Some(date)};
+            quality:95,dpi:Some(600),output_dpi:Some(600),trim_px:0.,scan_info:None,date:Some(date)};
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         assert!(export(&img,&[Region::from_rect(0.,0.,32.,32.)],&o,&AtomicBool::new(false),|_,_|{}).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
@@ -361,7 +382,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:parse_date("6.5.2001").unwrap()};
+            quality:95,dpi:Some(600),output_dpi:Some(600),trim_px:0.,scan_info:None,date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,32.,32.);
         assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
         assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
@@ -400,7 +421,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:None};
+            quality:95,dpi:Some(600),output_dpi:Some(600),trim_px:0.,scan_info:None,date:None};
         let r=Region::from_rect(0.,0.,32.,32.);
         let before=Local::now().date_naive();
         let mut files=Vec::new();
@@ -423,7 +444,7 @@ mod tests {
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let r=Region::from_rect(0.,0.,32.,32.);
         let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:parse_date("06.12.2010").unwrap()};
+            quality:95,dpi:Some(600),output_dpi:Some(600),trim_px:0.,scan_info:None,date:parse_date("06.12.2010").unwrap()};
         assert_eq!(export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
         assert!(dir.path().join("Foto_20101206_01.png").is_file());
         o.format="tif".into();

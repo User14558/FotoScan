@@ -8,6 +8,8 @@ pub struct Settings {
     pub dpi: u32,
     pub quality: u8,
     pub output_dpi: u32,
+    pub trim_mm: f64,
+    pub trim_px: f64,
     pub date: String,
     pub format: String,
     pub directory: String,
@@ -20,6 +22,8 @@ impl Default for Settings {
             dpi: 600,
             quality: 95,
             output_dpi: 600,
+            trim_mm: 0.20,
+            trim_px: 0.,
             date: String::new(),
             format: "jpg".into(),
             directory: String::new(),
@@ -61,16 +65,20 @@ mod tests {
         let cfg:Settings=serde_json::from_str(r#"{"device":"pixma:scanner","dpi":1200,"quality":90,"half_resolution":true,"prefix":"Scan"}"#).unwrap();
         assert_eq!(cfg.dpi,1200);
         assert_eq!(cfg.output_dpi,600);
+        assert_eq!(cfg.trim_mm,0.20);
+        assert_eq!(cfg.trim_px,0.);
         assert_eq!(cfg.quality,90);
         assert_eq!(cfg.prefix,"Scan");
         assert!(cfg.date.is_empty());
     }
     #[test]
     fn settings_round_trip_stores_both_resolutions_and_last_date() {
-        let cfg=Settings {dpi:1200,output_dpi:300,date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings {dpi:1200,output_dpi:300,trim_mm:-0.35,trim_px:4.,date:"06.05.2001".into(),..Settings::default()};
         let decoded:Settings=serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(decoded.dpi,1200);
         assert_eq!(decoded.output_dpi,300);
+        assert_eq!(decoded.trim_mm,-0.35);
+        assert_eq!(decoded.trim_px,4.);
         assert_eq!(decoded.date,"06.05.2001");
     }
 }

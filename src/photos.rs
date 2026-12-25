@@ -23,11 +23,52 @@ impl Region {
         let (w,h) = (self.width/2.0, self.height/2.0);
         [self.transform(-w,-h), self.transform(w,-h), self.transform(w,h), self.transform(-w,h)]
     }
+    /// Apply a non-destructive edge adjustment in original scan pixels.
+    /// Positive values inset the four sides; negative values add captured
+    /// surroundings, limited by the scan boundaries where possible.
+    pub fn with_trim(&self,pixels:f32,scan_width:u32,scan_height:u32)->Self {
+        if !pixels.is_finite() || pixels==0. {return self.clone();}
+        if pixels>0. {
+            // A tiny manually drawn region must never become empty.
+            let inset=pixels.min(((self.width.min(self.height)-1.)*0.5).max(0.));
+            return Self{width:self.width-2.*inset,height:self.height-2.*inset,..self.clone()};
+        }
+        let amount=-pixels;
+        let (s,c)=self.angle.sin_cos();
+        // Keep the original rectangle orientation. Each side can expand
+        // independently if another side already touches the scanner edge.
+        let (mut l,mut r,mut t,mut b)=(-self.width*0.5,self.width*0.5,-self.height*0.5,self.height*0.5);
+        let max_extension=|a:(f32,f32),b:(f32,f32),dx:f32,dy:f32|->f32{
+            let mut extension=amount;
+            for (x,y) in [self.transform(a.0,a.1),self.transform(b.0,b.1)] {
+                for (p,d,limit) in [(x,dx,scan_width as f32),(y,dy,scan_height as f32)] {
+                    // Ignore numerical noise for exactly axis-parallel directions.
+                    if d>1e-6 {extension=extension.min(((limit-p)/d).max(0.));}
+                    else if d< -1e-6 {extension=extension.min((p/-d).max(0.));}
+                }
+            }
+            extension
+        };
+        l-=max_extension((l,t),(l,b),-c,-s);
+        r+=max_extension((r,t),(r,b),c,s);
+        t-=max_extension((l,t),(r,t),s,-c);
+        b+=max_extension((l,b),(r,b),-s,c);
+        let (cx,cy)=self.transform((l+r)*0.5,(t+b)*0.5);
+        Self{cx,cy,width:r-l,height:b-t,..self.clone()}
+    }
     pub fn contains(&self, x: f32, y: f32) -> bool {
         let (s,c) = self.angle.sin_cos();
         let (dx,dy) = (x-self.cx, y-self.cy);
         (c*dx+s*dy).abs() <= self.width/2.0 && (-s*dx+c*dy).abs() <= self.height/2.0
     }
+}
+
+/// A physical edge adjustment is always converted using the source scan
+/// density, never the chosen output resolution. Imported images with an
+/// unknown density use an independent pixel adjustment.
+pub fn trim_pixels(mm:f64,px:f64,scan_dpi:Option<u32>)->f32 {
+    let v=match scan_dpi {Some(dpi)=>mm*dpi as f64/25.4,None=>px};
+    if v.is_finite(){v as f32}else{0.}
 }
 
 // A small closing operation connects weak edges and bridges tiny highlights.
@@ -505,6 +546,35 @@ pub fn crop_scaled(img:&RgbImage,r:&Region,reduction:u32)->RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn millimeter_margin_scales_with_original_scan_density() {
+        for dpi in [150,300,600,1200] {
+            let px=trim_pixels(0.2,7.,Some(dpi));
+            assert!((px as f64-0.2*dpi as f64/25.4).abs()<0.00001);
+        }
+        assert_eq!(trim_pixels(0.2,-3.,None),-3.);
+    }
+    #[test]
+    fn inset_is_symmetric_in_rotated_photo_coordinates() {
+        let r=Region{cx:100.,cy:100.,width:100.,height:60.,angle:0.23,turns:1};
+        let inner=r.with_trim(2.5,200,200);
+        assert_eq!((inner.cx,inner.cy,inner.angle,inner.turns),(r.cx,r.cy,r.angle,r.turns));
+        assert_eq!((inner.width,inner.height),(95.,55.));
+        let unchanged=r.with_trim(0.,200,200);
+        assert_eq!(unchanged.corners(),r.corners());
+        let outer=r.with_trim(-2.5,200,200);
+        assert!((outer.width-105.).abs()<0.0001 && (outer.height-65.).abs()<0.0001);
+        assert_eq!(r.width,100.);
+    }
+    #[test]
+    fn expansion_near_scan_edge_only_adds_captured_pixels() {
+        let r=Region::from_rect(0.,20.,70.,100.);
+        let outer=r.with_trim(-5.,100,120);
+        let c=outer.corners();
+        assert_eq!(c,[(0.,15.),(75.,15.),(75.,105.),(0.,105.)]);
+        let small=Region::from_rect(10.,10.,14.,14.).with_trim(20.,100,100);
+        assert_eq!((small.width,small.height),(1.,1.));
+    }
     #[test]
     fn separate_and_align() {
         let mut img=RgbImage::from_pixel(800,1000,Rgb([248,248,248]));

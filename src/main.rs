@@ -87,6 +87,8 @@ struct Ui {
     rotate_left:gtk::Button,
     rotate_right:gtk::Button,
     angle:gtk::SpinButton,
+    trim_label:gtk::Label,
+    trim:gtk::SpinButton,
     count:gtk::Label,
     folder:gtk::Entry,
     browse:gtk::Button,
@@ -102,6 +104,9 @@ struct Ui {
     view:Rc<RefCell<View>>,
     busy:Cell<bool>,
     changing_angle:Cell<bool>,
+    trim_in_pixels:Cell<bool>,
+    saved_trim_mm:Cell<f64>,
+    saved_trim_px:Cell<f64>,
     changing_storage_resolution:Cell<bool>,
     storage_limit:Cell<Option<u32>>,
     preferred_output_dpi:Cell<u32>,
@@ -142,6 +147,8 @@ impl Ui {
         let saved_date=canonical_date(export::parse_date(&cfg.date).unwrap_or(None));
         let preferred_output_dpi=if export::DPI_VALUES.contains(&cfg.output_dpi){cfg.output_dpi}else{600};
         let configured_scan_dpi=if export::DPI_VALUES.contains(&cfg.dpi){cfg.dpi}else{600};
+        let trim_mm=if cfg.trim_mm.is_finite(){cfg.trim_mm.clamp(-3.,3.)}else{0.20};
+        let trim_px=if cfg.trim_px.is_finite(){cfg.trim_px.clamp(-150.,150.)}else{0.};
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
             .default_width(1120).default_height(790).build();
@@ -187,6 +194,13 @@ impl Ui {
         rotate_right.set_tooltip_text(Some("90° im Uhrzeigersinn drehen"));
         turns.append(&label("Neigung"));turns.append(&angle);
         turns.append(&label("Drehung"));turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
+        let trim_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        let trim_label=label("Randbeschnitt (mm)");trim_label.set_width_chars(17);
+        let trim=gtk::SpinButton::with_range(-3.,3.,0.05);
+        trim.set_digits(2);trim.set_increments(0.05,0.5);trim.set_numeric(true);
+        trim.set_width_chars(6);trim.set_value(trim_mm);trim.set_hexpand(true);
+        trim.set_tooltip_text(Some("Für alle Fotobereiche: positiver Wert schneidet jede Kante weiter innen ab; negativer Wert fügt vorhandenen Scanrand hinzu. 0 = unverändert. Berechnung mit der tatsächlichen Scanauflösung."));
+        trim_row.append(&trim_label);trim_row.append(&trim);sidebar.append(&trim_row);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let heading=label("Ausgabe");heading.add_css_class("title-3");sidebar.append(&heading);
         let folder_box=gtk::Box::new(gtk::Orientation::Horizontal,5);
@@ -224,9 +238,9 @@ impl Ui {
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
             window,canvas,device,refresh,resolution,scan,open,cancel_button,detect,whole,delete,clear,
-            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
+            rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
-            changing_angle:Cell::new(false),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_trim_mm:Cell::new(trim_mm),saved_trim_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
@@ -243,9 +257,10 @@ impl Ui {
         self.quality.active_id().and_then(|s|s.parse().ok()).unwrap_or(95)
     }
     fn settings(&self)->Settings {
+        let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
             dpi:self.dpi(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
-            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone()}
+            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),trim_mm,trim_px}
     }
     fn save_settings(&self) {
         if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
@@ -274,6 +289,41 @@ impl Ui {
             self.storage_resolution.set_active(Some(0));
         }
         self.changing_storage_resolution.set(false);
+    }
+    fn trim_values(&self)->(f64,f64) {
+        if self.trim_in_pixels.get(){(self.saved_trim_mm.get(),self.trim.value())}
+        else{(self.trim.value(),self.saved_trim_px.get())}
+    }
+    fn trim_for_dpi(&self,dpi:Option<u32>)->f32 {
+        let (mm,px)=self.trim_values();
+        photos::trim_pixels(mm,px,dpi)
+    }
+    fn refresh_trim_unit(&self) {
+        let pixels={
+            let v=self.view.borrow();
+            v.image.is_some() && v.dpi.is_none()
+        };
+        if pixels==self.trim_in_pixels.get(){return;}
+        let (mm,px)=self.trim_values();
+        self.saved_trim_mm.set(mm);self.saved_trim_px.set(px);
+        self.trim_in_pixels.set(pixels);
+        if pixels {
+            self.trim_label.set_text("Randbeschnitt (px)");
+            self.trim.set_range(-150.,150.);self.trim.set_increments(1.,10.);
+            self.trim.set_digits(0);self.trim.set_value(px);
+            self.trim.set_tooltip_text(Some("Bei einem Bild ohne bekannte Scanauflösung wird der Randbeschnitt in Originalpixeln angegeben. Plus = innen, Minus = außen, 0 = unverändert."));
+        }else{
+            self.trim_label.set_text("Randbeschnitt (mm)");
+            self.trim.set_range(-3.,3.);self.trim.set_increments(0.05,0.5);
+            self.trim.set_digits(2);self.trim.set_value(mm);
+            self.trim.set_tooltip_text(Some("Für alle Fotobereiche: positiver Wert schneidet jede Kante weiter innen ab; negativer Wert fügt vorhandenen Scanrand hinzu. 0 = unverändert. Berechnung mit der tatsächlichen Scanauflösung."));
+        }
+    }
+    fn region_at(&self,v:&View,x:f32,y:f32)->Option<usize>{
+        let img=v.image.as_ref()?;
+        let trim=self.trim_for_dpi(v.dpi);
+        v.regions.iter().rposition(|r|r.with_trim(trim,img.width(),img.height()).contains(x,y))
+            .or_else(||v.regions.iter().rposition(|r|r.contains(x,y)))
     }
     fn normalize_date(&self)->Result<Option<chrono::NaiveDate>,String> {
         match export::parse_date(self.date.text().as_str()) {
@@ -310,6 +360,7 @@ impl Ui {
         self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
         self.quality.set_sensitive(!busy&&self.format()=="jpg");
         self.refresh_storage_resolution();
+        self.refresh_trim_unit();self.trim.set_sensitive(!busy);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(!busy&&n>0);
         self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
@@ -411,10 +462,11 @@ impl Ui {
             let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi,v.scan_info.clone())
         };
         let Some(img)=img else{return;};
+        self.trim.update();
         let format=self.format();
         let date=match self.normalize_date(){Ok(d)=>d,Err(_)=>return};
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
-            format,quality:self.quality(),date,dpi,scan_info,output_dpi:self.output_dpi()};
+            format,quality:self.quality(),date,dpi,scan_info,output_dpi:self.output_dpi(),trim_px:self.trim_for_dpi(dpi)};
         if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
         self.save_settings();self.begin("Fotos werden gespeichert …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();
@@ -471,8 +523,9 @@ impl Ui {
             let _=cr.save();
             cr.scale(img.width() as f64/surface.width() as f64,img.height() as f64/surface.height() as f64);
             let _=cr.set_source_surface(surface,0.,0.);let _=cr.paint();let _=cr.restore();
+            let trim=self.trim_for_dpi(v.dpi);
             for (i,r) in v.regions.iter().enumerate() {
-                let corners=r.corners();let selected=v.selected==Some(i);
+                let corners=r.with_trim(trim,img.width(),img.height()).corners();let selected=v.selected==Some(i);
                 let (red,green,blue)=if selected{(1.,0.82,0.16)}else{(0.17,0.85,0.42)};
                 cr.set_line_width(if selected{3./s}else{2./s});
                 cr.set_source_rgba(red,green,blue,0.10);
@@ -521,6 +574,7 @@ impl Ui {
         let u=self.clone();self.angle.connect_value_changed(move|a|{
             if !u.changing_angle.get(){u.selected_action(|r|r.angle=(a.value() as f32).to_radians());}
         });
+        let u=self.clone();self.trim.connect_value_changed(move|_|u.canvas.queue_draw());
         let u=self.clone();self.format.connect_changed(move|_|u.controls());
         let u=self.clone();self.resolution.connect_changed(move|_|u.controls());
         let u=self.clone();self.storage_resolution.connect_changed(move|_|{
@@ -558,7 +612,7 @@ impl Ui {
                 if let (Some((x1,y1,_,_)),Some((x2,y2)))=(v.drag.take(),v.to_image(u.canvas.width(),u.canvas.height(),x+dx,y+dy,true)){
                     if dx.abs()>5. && dy.abs()>5. {
                         v.regions.push(Region::from_rect(x1,y1,x2,y2));v.selected=Some(v.regions.len()-1);
-                    }else{v.selected=v.regions.iter().rposition(|r|r.contains(x2,y2));}
+                    }else{v.selected=u.region_at(&v,x2,y2);}
                 }
             }
             u.controls();
@@ -568,13 +622,13 @@ impl Ui {
         let click=gtk::GestureClick::new();click.set_button(1);
         let u=self.clone();click.connect_released(move|_,_,x,y|{
             if u.busy.get(){return;}
-            {let mut v=u.view.borrow_mut();if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.selected=v.regions.iter().rposition(|r|r.contains(x,y));}}
+            {let mut v=u.view.borrow_mut();if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.selected=u.region_at(&v,x,y);}}
             u.controls();
         });
         self.canvas.add_controller(click);
         let u=self.clone();self.window.connect_close_request(move|_|{
             if u.busy.get(){u.status.set_text("Bitte zuerst den laufenden Vorgang abbrechen oder abschließen.");glib::Propagation::Stop}
-            else{let _=u.normalize_date();u.save_settings();glib::Propagation::Proceed}
+            else{u.trim.update();let _=u.normalize_date();u.save_settings();glib::Propagation::Proceed}
         });
         let u=self.clone();glib::timeout_add_local(Duration::from_millis(100),move|| {
             while let Ok(m)=rx.try_recv(){u.receive(m);}
@@ -634,7 +688,18 @@ mod ui_tests {
         }
         ui.resolution.set_active_id(Some("1200"));ui.controls();
         assert_eq!(ui.output_dpi(),Some(600));
+        assert_eq!(ui.trim_label.text().as_str(),"Randbeschnitt (mm)");
+        ui.trim.set_value(0.35);
+        assert!((ui.trim_for_dpi(Some(600))-0.35*600./25.4).abs()<0.0001);
         ui.view.borrow_mut().dpi=None;ui.controls();
+        assert_eq!(ui.trim_label.text().as_str(),"Randbeschnitt (px)");
+        assert_eq!(ui.trim.value(),0.);
+        ui.trim.set_value(-4.);
+        assert_eq!(ui.trim_for_dpi(None),-4.);
+        ui.view.borrow_mut().dpi=Some(600);ui.controls();
+        assert!((ui.trim.value()-0.35).abs()<0.0001);
+        ui.view.borrow_mut().dpi=None;ui.controls();
+        assert_eq!(ui.trim.value(),-4.);
         assert_eq!(ui.output_dpi(),None);
         assert!(!ui.storage_resolution.is_sensitive());
         ui.format.set_active_id(Some("png"));ui.controls();

@@ -1266,7 +1266,11 @@ mod ui_tests {
         let mut corrected=(*first.image).clone();corrected.put_pixel(16,16,image::Rgb([11,22,33]));
         ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:1,spots:1,example:Some((16,16))}));
         assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
-        assert!(ui.compare.is_visible());assert!(ui.compare_detail.is_visible());
+        // The Xvfb test does not present this window. Check the widget's
+        // own visibility property rather than effective ancestor visibility.
+        assert!(ui.comparison.borrow().as_ref().is_some_and(|c|c.detail.is_some()));
+        assert!(ui.compare.property::<bool>("visible"));
+        assert!(ui.compare_detail.property::<bool>("visible"));
         ui.compare.set_active(true);
         assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
         ui.window.close();

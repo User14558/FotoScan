@@ -71,6 +71,107 @@ fn oriented_bounds(points: &[(f32,f32)]) -> Region {
     best.1
 }
 
+fn color_distance(a:[u8;3],b:[u8;3])->u8 {
+    (0..3).map(|k|a[k].abs_diff(b[k])).max().unwrap_or(0)
+}
+
+// Sample the entire platen, not only its perimeter. A photo touching several
+// sides or a dark edge of the scanner must not become the estimated background.
+fn background(img:&RgbImage)->[u8;3] {
+    let (w,h)=(img.width() as usize,img.height() as usize);
+    let stride=(w.max(h)/160).max(1);
+    // Keep an inset so the hardware's very outer border is not sampled.
+    let inset_x=(w/40).max(1).min((w-1)/2);
+    let inset_y=(h/40).max(1).min((h-1)/2);
+    let mut count=vec![0u32;4096];
+    let mut border=vec![0u32;4096];
+    let mut sides=vec![0u8;4096];
+    let mut sum=vec![[0u64;3];4096];
+    let mut sampled=0u32;
+    for y in (inset_y..h-inset_y).step_by(stride) {
+        for x in (inset_x..w-inset_x).step_by(stride) {
+            sampled+=1;
+            let p=img.get_pixel(x as u32,y as u32).0;
+            // Flat samples are evidence of the lid rather than patterned photo content.
+            let flat=[(x.saturating_sub(2),y),((x+2).min(w-1),y),
+                      (x,y.saturating_sub(2)),(x,(y+2).min(h-1))]
+                .iter().all(|&(xx,yy)|color_distance(p,img.get_pixel(xx as u32,yy as u32).0)<=14);
+            if !flat {continue;}
+            let key=((p[0] as usize>>4)<<8)|((p[1] as usize>>4)<<4)|(p[2] as usize>>4);
+            count[key]+=1;
+            for k in 0..3 {sum[key][k]+=p[k] as u64;}
+            let mut side=0;
+            if x<w/6 {side|=1;}
+            if x+w/6>=w {side|=2;}
+            if y<h/6 {side|=4;}
+            if y+h/6>=h {side|=8;}
+            if side!=0 {border[key]+=1;sides[key]|=side;}
+        }
+    }
+
+    let mean=|i:usize|-> [u8;3] {
+        std::array::from_fn(|k|(sum[i][k]/count[i].max(1) as u64) as u8)
+    };
+    let score=|i:usize|count[i]+2*border[i];
+    let mode=(0..count.len()).filter(|&i|count[i]>0).max_by_key(|&i|score(i));
+    // For the usual white flatbed lid, even a relatively small exposed area
+    // can provide better evidence than a large photo covering the edges.
+    // Require a coherent light, nearly neutral sample group near two sides.
+    let white=(0..count.len()).filter(|&i|{
+        if count[i]<(sampled/45).max(8) || sides[i].count_ones()<2 {return false;}
+        let p=mean(i);
+        let lo=*p.iter().min().unwrap();
+        let hi=*p.iter().max().unwrap();
+        lo>=205 && hi-lo<=24
+    }).max_by_key(|&i|score(i));
+    white.or(mode).map(mean).unwrap_or([255,255,255])
+}
+
+// Optical/physical scan edges can form a narrow dark strip that joins an
+// otherwise separate photograph to the platen frame. Ignore only short runs
+// of almost uniform, contrasting lines across an entire side, never a broad
+// photo that simply touches that side.
+fn remove_edge_strips(img:&RgbImage, bg:[u8;3], mask:&mut [bool]) {
+    let (w,h)=(img.width() as usize,img.height() as usize);
+    for side in 0..4 {
+        let (normal,tangent)=if side<2{(h,w)}else{(w,h)};
+        let margin=(tangent/40).max(1).min((tangent-1)/2);
+        let span=tangent-2*margin;
+        if span<8 || normal<8 {continue;}
+        let step=(span/128).max(1);
+        let pixel=|d:usize,t:usize| -> (usize,usize) {
+            match side {0=>(t,d),1=>(t,h-1-d),2=>(d,t),_=>(w-1-d,t)}
+        };
+        let mut values=[Vec::new(),Vec::new(),Vec::new()];
+        for t in (margin..tangent-margin).step_by(step) {
+            let (x,y)=pixel(0,t);
+            let p=img.get_pixel(x as u32,y as u32).0;
+            for k in 0..3 {values[k].push(p[k]);}
+        }
+        let edge:[u8;3]=std::array::from_fn(|k|{
+            values[k].sort_unstable();values[k][values[k].len()/2]
+        });
+        if color_distance(edge,bg)<=27 {continue;}
+        let uniform=|d:usize|{
+            let (mut n,mut matched)=(0usize,0usize);
+            for t in (margin..tangent-margin).step_by(step) {
+                let (x,y)=pixel(d,t);n+=1;
+                if color_distance(img.get_pixel(x as u32,y as u32).0,edge)<=22 {matched+=1;}
+            }
+            matched*100>=n*92
+        };
+        let limit=(normal*3/100).max(1).min(normal-1);
+        let mut depth=0;
+        while depth<=limit && uniform(depth) {depth+=1;}
+        if depth==0 || depth>limit {continue;}
+        for d in 0..depth {
+            for t in 0..tangent {
+                let (x,y)=pixel(d,t);mask[y*w+x]=false;
+            }
+        }
+    }
+}
+
 pub fn detect(full: &RgbImage) -> Vec<Region> {
     let (fw,fh)=full.dimensions();
     if fw<8 || fh<8 { return Vec::new(); }
@@ -78,26 +179,9 @@ pub fn detect(full: &RgbImage) -> Vec<Region> {
     let (w,h)=((fw as f32*factor).round().max(1.0) as u32,(fh as f32*factor).round().max(1.0) as u32);
     let small=image::imageops::resize(full,w,h,FilterType::Triangle);
     let (w,h)=(w as usize,h as usize);
-    // Estimate the flatbed lid colour from many samples along all four edges.
-    // The median ignores small photos touching single edges.
-    let mut channels=[Vec::new(),Vec::new(),Vec::new()];
-    let step=((w+h)/600).max(1);
-    for x in (0..w).step_by(step) {
-        for y in [0,h-1] {
-            for c in 0..3 { channels[c].push(small.get_pixel(x as u32,y as u32)[c]); }
-        }
-    }
-    for y in (0..h).step_by(step) {
-        for x in [0,w-1] {
-            for c in 0..3 { channels[c].push(small.get_pixel(x as u32,y as u32)[c]); }
-        }
-    }
-    let bg:[u8;3]=std::array::from_fn(|c| {
-        channels[c].sort_unstable(); channels[c][channels[c].len()/2]
-    });
-    let mut mask:Vec<bool>=small.pixels().map(|p| {
-        (0..3).map(|c|p[c].abs_diff(bg[c])).max().unwrap_or(0)>27
-    }).collect();
+    let bg=background(&small);
+    let mut mask:Vec<bool>=small.pixels().map(|p| color_distance(p.0,bg)>27).collect();
+    remove_edge_strips(&small,bg,&mut mask);
     mask=morphology(&mask,w,h,true);
     mask=morphology(&mask,w,h,true);
     mask=morphology(&mask,w,h,false);
@@ -127,6 +211,14 @@ pub fn detect(full: &RgbImage) -> Vec<Region> {
         let mut r=oriented_bounds(&boundary);
         if r.width < 18. || r.height < 18. || r.width*r.height < (w*h) as f32*0.008 {continue;}
         if count as f32/(r.width*r.height)<0.12 {continue;}
+        // Axis-aligned edge photos must not extend past the captured image.
+        // Clipping the padded bounds avoids a synthetic white one-pixel rim.
+        if r.angle.abs()<0.00001 {
+            let (x1,y1)=(r.cx-r.width/2.,r.cy-r.height/2.);
+            let (x2,y2)=(r.cx+r.width/2.,r.cy+r.height/2.);
+            r=Region::from_rect(x1.clamp(0.,w as f32),y1.clamp(0.,h as f32),
+                                x2.clamp(0.,w as f32),y2.clamp(0.,h as f32));
+        }
         // Convert from detection image to the original scan at full resolution.
         let sx=fw as f32/w as f32;
         let sy=fh as f32/h as f32;
@@ -200,6 +292,39 @@ mod tests {
         let cropped=crop(&img,&regs[0]);
         assert!((cropped.width() as i32-500).abs()<12);
         assert!((cropped.height() as i32-240).abs()<12);
+    }
+    #[test]
+    fn large_photo_touching_three_edges_is_recognised() {
+        let img=RgbImage::from_fn(800,1000,|x,_y|
+            if x<600 {Rgb([65,98,145])}else{Rgb([248,248,248])});
+        let regs=detect(&img);
+        assert_eq!(regs.len(),1,"{regs:?}");
+        let r=&regs[0];
+        assert!((r.cx-300.).abs()<4. && (r.cy-500.).abs()<4.,"{r:?}");
+        assert!((r.width-600.).abs()<4. && (r.height-1000.).abs()<4.,"{r:?}");
+        assert!(r.corners().iter().all(|&(x,y)|x>=0. && y>=0. && x<=800. && y<=1000.));
+    }
+    #[test]
+    fn edge_frame_does_not_connect_two_photos() {
+        let img=RgbImage::from_fn(800,1000,|x,y|{
+            if x<5||x>=795||y<5||y>=995 {Rgb([10,12,14])}
+            else if x<380 && (90..410).contains(&y) {Rgb([52,112,148])}
+            else if (200..680).contains(&x) && y>=580 {Rgb([130,52,80])}
+            else {Rgb([247,247,247])}
+        });
+        let regs=detect(&img);
+        assert_eq!(regs.len(),2,"{regs:?}");
+        assert!((regs[0].cx-192.).abs()<5. && (regs[0].cy-250.).abs()<5.,"{:?}",regs[0]);
+        assert!((regs[1].cx-440.).abs()<5. && (regs[1].cy-787.5).abs()<5.,"{:?}",regs[1]);
+    }
+    #[test]
+    fn photo_in_corner() {
+        let img=RgbImage::from_fn(800,1000,|x,y|
+            if x<420 && y<300 {Rgb([45,90,120])}else{Rgb([249,249,249])});
+        let regs=detect(&img);
+        assert_eq!(regs.len(),1,"{regs:?}");
+        assert!(regs[0].corners()[0].0.abs()<1. && regs[0].corners()[0].1.abs()<1.,"{:?}",regs[0]);
+        assert!((regs[0].width-420.).abs()<4. && (regs[0].height-300.).abs()<4.);
     }
     #[test]
     fn white_is_empty() {

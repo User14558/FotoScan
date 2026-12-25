@@ -172,8 +172,8 @@ impl Ui {
         if !qualities.set_active_id(Some(&cfg.quality.to_string())) {qualities.set_active_id(Some("95"));}
         row(&sidebar,"JPEG-Qualität",&qualities);
         let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);row(&sidebar,"Dateiname / Präfix",&prefix);
-        let date=gtk::Entry::new();date.set_placeholder_text(Some("JJJJ-MM-TT HH:MM:SS"));
-        date.set_tooltip_text(Some("Optional; wird als EXIF-Aufnahmedatum in alle JPEGs dieses Exports geschrieben."));
+        let date=gtk::Entry::new();date.set_placeholder_text(Some("z. B. 6.5.2001"));
+        date.set_tooltip_text(Some("Optional: T.M.JJJJ oder TT.MM.JJJJ. Für EXIF wird 00:00:00 als technischer Platzhalter für die unbekannte Uhrzeit verwendet."));
         row(&sidebar,"Aufnahmedatum (JPEG, optional)",&date);
         let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");sidebar.append(&export_button);
         let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
@@ -324,10 +324,10 @@ impl Ui {
         let Some(img)=img else{return;};
         let date_text=self.date.text().trim().to_string();
         let format=self.format();
-        let date=if date_text.is_empty() || format!="jpg" {None}else{
-            match chrono::NaiveDateTime::parse_from_str(&date_text,"%Y-%m-%d %H:%M:%S") {
-                Ok(d) if (1..=9999).contains(&chrono::Datelike::year(&d))=>Some(d),
-                _=>{self.status.set_text("Datum bitte als JJJJ-MM-TT HH:MM:SS eingeben oder leer lassen.");return;}
+        let date=if format!="jpg" {None}else{
+            match export::parse_date(&date_text) {
+                Ok(d)=>d,
+                Err(e)=>{self.status.set_text(&e);return;}
             }
         };
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),

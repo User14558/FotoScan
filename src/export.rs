@@ -1,5 +1,5 @@
 use crate::photos::{Region,crop};
-use chrono::NaiveDateTime;
+use chrono::NaiveDate;
 use image::{RgbImage, DynamicImage, ImageFormat};
 use std::{io::{Write},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
 
@@ -10,7 +10,26 @@ pub struct Options {
     pub format: String,
     pub quality: u8,
     pub dpi: Option<u32>,
-    pub date: Option<NaiveDateTime>,
+    pub date: Option<NaiveDate>,
+}
+
+/// Parse the German date format, with one or two digits for day and month.
+/// The year must contain exactly four digits. An empty field means unknown.
+pub fn parse_date(text:&str)->Result<Option<NaiveDate>,String>{
+    let text=text.trim();
+    if text.is_empty(){return Ok(None);}
+    let error="Ungültiges Aufnahmedatum. Bitte T.M.JJJJ eingeben (z. B. 6.5.2001) oder leer lassen.";
+    let parts:Vec<&str>=text.split('.').collect();
+    if parts.len()!=3 || !(1..=2).contains(&parts[0].len()) ||
+        !(1..=2).contains(&parts[1].len()) || parts[2].len()!=4 ||
+        parts.iter().any(|p|!p.bytes().all(|b|b.is_ascii_digit())) {
+        return Err(error.into());
+    }
+    let day=parts[0].parse::<u32>().map_err(|_|error.to_string())?;
+    let month=parts[1].parse::<u32>().map_err(|_|error.to_string())?;
+    let year=parts[2].parse::<i32>().map_err(|_|error.to_string())?;
+    if year==0 {return Err(error.into());}
+    NaiveDate::from_ymd_opt(year,month,day).map(Some).ok_or_else(||error.to_string())
 }
 
 pub fn validate(o:&Options)->Result<(),String> {
@@ -30,9 +49,11 @@ fn jpeg_segment(marker:u8,data:&[u8])->Vec<u8>{
     out.extend_from_slice(data);out
 }
 
-fn exif(date:NaiveDateTime)->Vec<u8>{
-    // Standard little-endian TIFF EXIF: IFD0 links to ExifIFD containing DateTimeOriginal.
-    let value=date.format("%Y:%m:%d %H:%M:%S").to_string();
+fn exif(date:NaiveDate)->Vec<u8>{
+    // EXIF DateTimeOriginal is a 20-byte date/time string. Use midnight solely
+    // as a compatibility placeholder for the unknown exposure time.
+    // DateTimeDigitized is not set: it describes digitization, not exposure.
+    let value=format!("{} 00:00:00",date.format("%Y:%m:%d"));
     let mut t=vec![b'I',b'I',42,0,8,0,0,0];
     t.extend_from_slice(&1u16.to_le_bytes()); // IFD0 count
     t.extend_from_slice(&0x8769u16.to_le_bytes()); // ExifIFD pointer
@@ -40,21 +61,18 @@ fn exif(date:NaiveDateTime)->Vec<u8>{
     t.extend_from_slice(&1u32.to_le_bytes());
     t.extend_from_slice(&26u32.to_le_bytes()); // IFD at 8+2+12+4
     t.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
-    t.extend_from_slice(&2u16.to_le_bytes());
-    let offset=56u32; // 26+2+24+4
-    for tag in [0x9003u16,0x9004u16] {
-        t.extend_from_slice(&tag.to_le_bytes());
-        t.extend_from_slice(&2u16.to_le_bytes()); // ASCII
-        t.extend_from_slice(&20u32.to_le_bytes());
-        t.extend_from_slice(&offset.to_le_bytes());
-    }
+    t.extend_from_slice(&1u16.to_le_bytes());
+    t.extend_from_slice(&0x9003u16.to_le_bytes()); // DateTimeOriginal
+    t.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    t.extend_from_slice(&20u32.to_le_bytes());
+    t.extend_from_slice(&44u32.to_le_bytes()); // 26+2+12+4
     t.extend_from_slice(&0u32.to_le_bytes());
     t.extend_from_slice(value.as_bytes());t.push(0);
     let mut payload=b"Exif\0\0".to_vec();payload.extend_from_slice(&t);
     jpeg_segment(0xe1,&payload)
 }
 
-fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDateTime>)->Result<Vec<u8>,String> {
+fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDate>)->Result<Vec<u8>,String> {
     let data=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->std::io::Result<Vec<u8>> {
         let mut encoder=mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
         encoder.set_size(img.width() as usize,img.height() as usize);
@@ -126,7 +144,7 @@ pub fn export(
                 },
                 _=>return Err("Unbekanntes Ausgabeformat.".to_string()),
             };
-            let base=if let Some(date)=o.date {format!("{}_{}",o.prefix,date.format("%Y%m%d_%H%M%S"))}
+            let base=if let Some(date)=o.date {format!("{}_{}",o.prefix,date.format("%Y%m%d"))}
             else{o.prefix.clone()};
             save_new(&o.folder,&base,&o.format,&bytes)
         })();
@@ -143,14 +161,36 @@ mod tests {
     use super::*;
     #[test]
     fn jpeg_has_date_and_resolution() {
-        let d=NaiveDateTime::parse_from_str("1985-04-03 14:25:00","%Y-%m-%d %H:%M:%S").unwrap();
+        let d=parse_date("3.4.1985").unwrap().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let bytes=encode_jpeg(&img,95,Some(600),Some(d)).unwrap();
         assert_eq!(image::load_from_memory(&bytes).unwrap().width(),32);
         assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
         let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
         let f=exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap();
-        assert_eq!(f.display_value().to_string(),"1985-04-03 14:25:00");
+        assert_eq!(f.display_value().to_string(),"1985-04-03 00:00:00");
+        assert!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).is_none());
+    }
+    #[test]
+    fn german_date() {
+        assert_eq!(parse_date("6.5.2001").unwrap(),NaiveDate::from_ymd_opt(2001,5,6));
+        assert_eq!(parse_date("06.12.2010").unwrap(),NaiveDate::from_ymd_opt(2010,12,6));
+        assert_eq!(parse_date(" 29.2.2000 ").unwrap(),NaiveDate::from_ymd_opt(2000,2,29));
+        assert_eq!(parse_date(" ").unwrap(),None);
+        for bad in ["31.4.2010","29.2.2001","0.1.2000","6.5.01","6.5.0000","001.1.2000","1.13.2000","6.5.2001 00:00:00"] {
+            assert!(parse_date(bad).is_err(),"unexpected valid date: {bad}");
+        }
+    }
+    #[test]
+    fn export_uses_date_without_time_in_filename() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(600),date:parse_date("6.5.2001").unwrap()};
+        let r=Region::from_rect(0.,0.,32.,32.);
+        assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
+        assert!(dir.path().join("Foto_20010506.jpg").is_file());
+        assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
     }
     #[test]
     fn does_not_overwrite() {

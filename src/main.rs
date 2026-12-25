@@ -120,8 +120,8 @@ struct Ui {
     live_surface:RefCell<Option<cairo::ImageSurface>>,
     changing_angle:Cell<bool>,
     trim_in_pixels:Cell<bool>,
-    saved_extra_trim_mm:Cell<f64>,
-    saved_trim_px:Cell<f64>,
+    saved_margin_mm:Cell<f64>,
+    saved_margin_px:Cell<f64>,
     changing_storage_resolution:Cell<bool>,
     storage_limit:Cell<Option<u32>>,
     preferred_output_dpi:Cell<u32>,
@@ -164,8 +164,8 @@ impl Ui {
         let saved_date=canonical_date(export::parse_date(&cfg.date).unwrap_or(None));
         let preferred_output_dpi=if export::valid_dpi(cfg.output_dpi){cfg.output_dpi}else{600};
         let configured_scan_dpi=if export::valid_dpi(cfg.dpi){cfg.dpi}else{600};
-        let trim_mm=if cfg.extra_trim_mm.is_finite(){cfg.extra_trim_mm.clamp(0.,photos::MAX_EXTRA_TRIM_MM)}else{0.};
-        let trim_px=if cfg.trim_px.is_finite(){cfg.trim_px.clamp(0.,photos::MAX_EXTRA_TRIM_PX)}else{0.};
+        let trim_mm=if cfg.additional_margin_mm.is_finite(){cfg.additional_margin_mm.clamp(0.,photos::MAX_EXTRA_MARGIN_MM)}else{0.};
+        let trim_px=if cfg.additional_margin_px.is_finite(){cfg.additional_margin_px.clamp(0.,photos::MAX_EXTRA_MARGIN_PX)}else{0.};
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
             .default_width(1120).default_height(790).build();
@@ -216,11 +216,11 @@ impl Ui {
         turns.append(&label("Neigung"));turns.append(&angle);
         turns.append(&label("Drehung"));turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
         let trim_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
-        let trim_label=label("Zus. Randbeschnitt (mm)");trim_label.set_width_chars(17);
-        let trim=gtk::SpinButton::with_range(0.,photos::MAX_EXTRA_TRIM_MM,0.05);
+        let trim_label=label("Zusätzlicher Rand (mm)");trim_label.set_width_chars(17);
+        let trim=gtk::SpinButton::with_range(0.,photos::MAX_EXTRA_MARGIN_MM,0.05);
         trim.set_digits(2);trim.set_increments(0.05,0.5);trim.set_numeric(true);
         trim.set_width_chars(6);trim.set_value(trim_mm);trim.set_hexpand(true);
-        trim.set_tooltip_text(Some("Automatisch 0,5 mm pro Kante nach innen. Der zusätzliche Randbeschnitt (0 bis 5 mm) wird mit der tatsächlichen Scanauflösung berechnet."));
+        trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         trim_row.append(&trim_label);trim_row.append(&trim);sidebar.append(&trim_row);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let heading=label("Ausgabe");heading.add_css_class("title-3");sidebar.append(&heading);
@@ -261,7 +261,7 @@ impl Ui {
             window,canvas,device,refresh,resolution,scan_area,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),preferred_scan_area:Cell::new(preferred_scan_area),changing_scan_area:Cell::new(false),scan,open,cancel_button,detect,whole,delete,clear,
             rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
-            changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_extra_trim_mm:Cell::new(trim_mm),saved_trim_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
@@ -380,7 +380,7 @@ impl Ui {
         let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
             dpi:self.preferred_scan_dpi.get(),scan_area:self.preferred_scan_area.get().id().into(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
-            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),extra_trim_mm:trim_mm,trim_px}
+            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),additional_margin_mm:trim_mm,additional_margin_px:trim_px}
     }
     fn save_settings(&self) {
         if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
@@ -412,12 +412,12 @@ impl Ui {
         self.changing_storage_resolution.set(false);
     }
     fn trim_values(&self)->(f64,f64) {
-        if self.trim_in_pixels.get(){(self.saved_extra_trim_mm.get(),self.trim.value())}
-        else{(self.trim.value(),self.saved_trim_px.get())}
+        if self.trim_in_pixels.get(){(self.saved_margin_mm.get(),self.trim.value())}
+        else{(self.trim.value(),self.saved_margin_px.get())}
     }
     fn trim_for_dpi(&self,dpi:Option<u32>)->f32 {
         let (mm,px)=self.trim_values();
-        photos::extra_trim_pixels(mm,px,dpi)
+        photos::margin_trim_pixels(mm,px,dpi)
     }
     fn refresh_trim_unit(&self) {
         let pixels={
@@ -426,18 +426,18 @@ impl Ui {
         };
         if pixels==self.trim_in_pixels.get(){return;}
         let (mm,px)=self.trim_values();
-        self.saved_extra_trim_mm.set(mm);self.saved_trim_px.set(px);
+        self.saved_margin_mm.set(mm);self.saved_margin_px.set(px);
         self.trim_in_pixels.set(pixels);
         if pixels {
-            self.trim_label.set_text("Zus. Randbeschnitt (px)");
-            self.trim.set_range(0.,photos::MAX_EXTRA_TRIM_PX);self.trim.set_increments(1.,10.);
+            self.trim_label.set_text("Zusätzlicher Rand (px)");
+            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_PX);self.trim.set_increments(1.,10.);
             self.trim.set_digits(0);self.trim.set_value(px);
-            self.trim.set_tooltip_text(Some("Ohne bekannte Scanauflösung ist ein Beschnitt in Millimetern nicht möglich. Zusätzlicher Beschnitt in Originalpixeln (0 = unverändert)."));
+            self.trim.set_tooltip_text(Some("Ohne bekannte Scanauflösung wird vorhandener Rand in Originalpixeln ergänzt (0 = unverändert)."));
         }else{
-            self.trim_label.set_text("Zus. Randbeschnitt (mm)");
-            self.trim.set_range(0.,photos::MAX_EXTRA_TRIM_MM);self.trim.set_increments(0.05,0.5);
+            self.trim_label.set_text("Zusätzlicher Rand (mm)");
+            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_MM);self.trim.set_increments(0.05,0.5);
             self.trim.set_digits(2);self.trim.set_value(mm);
-            self.trim.set_tooltip_text(Some("Automatisch 0,5 mm pro Kante nach innen. Der zusätzliche Randbeschnitt (0 bis 5 mm) wird mit der tatsächlichen Scanauflösung berechnet."));
+            self.trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         }
     }
     fn region_at(&self,v:&View,x:f32,y:f32)->Option<usize>{
@@ -945,20 +945,20 @@ mod ui_tests {
         }
         ui.resolution.set_active_id(Some("1200"));ui.controls();
         assert_eq!(ui.output_dpi(),Some(600));
-        assert_eq!(ui.trim_label.text().as_str(),"Zus. Randbeschnitt (mm)");
+        assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (mm)");
         assert_eq!(ui.trim.value(),0.);
         assert!((ui.trim_for_dpi(Some(600))-0.5*600./25.4).abs()<0.0001);
         assert_eq!(ui.trim.adjustment().lower(),0.);
         assert_eq!(ui.trim.adjustment().upper(),5.);
         ui.trim.set_value(0.35);
-        assert!((ui.trim_for_dpi(Some(600))-0.85*600./25.4).abs()<0.0001);
+        assert!((ui.trim_for_dpi(Some(600))-0.15*600./25.4).abs()<0.0001);
         ui.view.borrow_mut().dpi=None;ui.controls();
-        assert_eq!(ui.trim_label.text().as_str(),"Zus. Randbeschnitt (px)");
+        assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (px)");
         assert_eq!(ui.trim.value(),0.);
         ui.trim.set_value(-4.);
         assert_eq!(ui.trim_for_dpi(None),0.);
         ui.trim.set_value(4.);
-        assert_eq!(ui.trim_for_dpi(None),4.);
+        assert_eq!(ui.trim_for_dpi(None),-4.);
         ui.view.borrow_mut().dpi=Some(600);ui.controls();
         assert!((ui.trim.value()-0.35).abs()<0.0001);
         ui.view.borrow_mut().dpi=None;ui.controls();

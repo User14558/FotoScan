@@ -378,14 +378,14 @@ mod tests {
         assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(72,52));
     }
     #[test]
-    fn automatic_half_millimeter_and_extra_trim_export_once(){
+    fn automatic_half_millimeter_and_additional_margin_export_once(){
         let dir=tempfile::tempdir().unwrap();
-        let img=RgbImage::from_pixel(240,200,image::Rgb([80,120,160]));
+        let img=RgbImage::from_pixel(280,240,image::Rgb([80,120,160]));
         let date=parse_date("6.5.2001").unwrap();
-        let r=Region::from_rect(20.,20.,220.,180.);
-        for (i,(extra,w,h)) in [(0.,76,56),(0.5,53,33)].into_iter().enumerate(){
+        let r=Region::from_rect(40.,40.,240.,200.);
+        for (i,(extra,w,h)) in [(0.,76,56),(0.25,88,68),(0.5,100,80),(0.75,112,92),(1.,124,104)].into_iter().enumerate(){
             let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-                quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::extra_trim_pixels(extra,0.,Some(1200)),scan_info:None,date};
+                quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::margin_trim_pixels(extra,0.,Some(1200)),scan_info:None,date};
             export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
             let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{:02}.png",i+1))).unwrap();
             assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(w,h));

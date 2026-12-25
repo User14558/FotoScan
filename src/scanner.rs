@@ -11,7 +11,32 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct Device {
     pub id: String,
-    pub name: String,
+    pub make: String,
+    pub model: String,
+}
+impl Device {
+    pub fn name(&self) -> String {
+        format!("{} {}", self.make, self.model).trim().to_string()
+    }
+}
+
+// Capture metadata alongside the scan, not at export time or from the
+// currently selected scanner (which may have changed since scanning).
+#[derive(Debug, Clone)]
+pub struct ScanInfo {
+    pub device: Device,
+    pub digitized: chrono::NaiveDateTime,
+}
+
+fn parse_devices(text:&str) -> Vec<Device> {
+    text.lines().filter_map(|line| {
+        let mut parts=line.splitn(3,'\t');
+        let id=parts.next()?;
+        let make=parts.next()?;
+        let model=parts.next()?;
+        if id.trim().is_empty() {return None;}
+        Some(Device {id:id.into(),make:make.trim().into(),model:model.trim().into()})
+    }).collect()
 }
 
 fn wait(
@@ -51,7 +76,7 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     let mut out = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut err = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut child = Command::new("scanimage")
-        .args(["-f", "%d\t%v %m%n"])
+        .args(["-f", "%d\t%v\t%m%n"])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out.try_clone().map_err(|e| e.to_string())?))
@@ -62,16 +87,7 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     if !status.success() {
         return Err(format!("Scanner-Suche fehlgeschlagen: {}", read_text(&mut err)));
     }
-    Ok(read_text(&mut out)
-        .lines()
-        .filter_map(|line| {
-            let (id, name) = line.split_once('\t')?;
-            if id.trim().is_empty() {
-                return None;
-            }
-            Some(Device { id: id.into(), name: name.trim().into() })
-        })
-        .collect())
+    Ok(parse_devices(&read_text(&mut out)))
 }
 
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
@@ -118,4 +134,20 @@ pub fn scan(
     .decode()
     .map(|img| img.into_rgb8())
     .map_err(|e| format!("Scanbild konnte nicht gelesen werden: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn separates_sane_vendor_and_model() {
+        let devices=parse_devices("pixma:04A91912\tCanon\tCanoScan LiDE 400\nother:0\tExample Brand\tModel with spaces\nunknown:1\t\t\ninvalid\n");
+        assert_eq!(devices.len(),3);
+        assert_eq!(devices[0].id,"pixma:04A91912");
+        assert_eq!(devices[0].make,"Canon");
+        assert_eq!(devices[0].model,"CanoScan LiDE 400");
+        assert_eq!(devices[1].make,"Example Brand");
+        assert_eq!(devices[1].model,"Model with spaces");
+        assert!(devices[2].name().is_empty());
+    }
 }

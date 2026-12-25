@@ -1,4 +1,4 @@
-use crate::photos::{Region,crop,crop_scaled};
+use crate::{photos::{Region,crop,crop_scaled},scanner::ScanInfo};
 use chrono::{Local,NaiveDate};
 use image::{RgbImage, DynamicImage, ImageFormat};
 use std::{io::{Write},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
@@ -12,6 +12,7 @@ pub struct Options {
     pub dpi: Option<u32>,
     pub half_resolution: bool,
     pub date: Option<NaiveDate>,
+    pub scan_info: Option<ScanInfo>,
 }
 
 /// Parse the German date format, with one or two digits for day and month.
@@ -49,30 +50,72 @@ fn jpeg_segment(marker:u8,data:&[u8])->Vec<u8>{
     out.extend_from_slice(data);out
 }
 
-fn exif(date:NaiveDate)->Vec<u8>{
-    // EXIF DateTimeOriginal is a 20-byte date/time string. Use midnight solely
-    // as a compatibility placeholder for the unknown exposure time.
-    // DateTimeDigitized is not set: it describes digitization, not exposure.
-    let value=format!("{} 00:00:00",date.format("%Y:%m:%d"));
-    let mut t=vec![b'I',b'I',42,0,8,0,0,0];
-    t.extend_from_slice(&1u16.to_le_bytes()); // IFD0 count
-    t.extend_from_slice(&0x8769u16.to_le_bytes()); // ExifIFD pointer
-    t.extend_from_slice(&4u16.to_le_bytes()); // LONG
-    t.extend_from_slice(&1u32.to_le_bytes());
-    t.extend_from_slice(&26u32.to_le_bytes()); // IFD at 8+2+12+4
-    t.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
-    t.extend_from_slice(&1u16.to_le_bytes());
-    t.extend_from_slice(&0x9003u16.to_le_bytes()); // DateTimeOriginal
-    t.extend_from_slice(&2u16.to_le_bytes()); // ASCII
-    t.extend_from_slice(&20u32.to_le_bytes());
-    t.extend_from_slice(&44u32.to_le_bytes()); // 26+2+12+4
-    t.extend_from_slice(&0u32.to_le_bytes());
-    t.extend_from_slice(value.as_bytes());t.push(0);
+// Minimal TIFF/EXIF writer. All offsets are relative to the TIFF header,
+// not the JPEG segment. ASCII values <=4 bytes are stored inline.
+struct IfdEntry {
+    tag:u16,
+    kind:u16,
+    count:u32,
+    bytes:Vec<u8>,
+}
+fn ascii_entry(tag:u16,value:&str)->IfdEntry {
+    // EXIF ASCII is seven-bit and NUL-terminated. Limit device-supplied
+    // names so they cannot make the JPEG APP1 segment exceed its limit.
+    let mut bytes:Vec<u8>=value.chars().filter(|c|!c.is_control()).take(512)
+        .map(|c|if c.is_ascii(){c as u8}else{b'?'}).collect();
+    bytes.push(0);
+    IfdEntry{tag,kind:2,count:bytes.len() as u32,bytes}
+}
+fn write_ifd(t:&mut Vec<u8>,offset:usize,entries:&[IfdEntry]) {
+    t[offset..offset+2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i,e) in entries.iter().enumerate() {
+        let p=offset+2+i*12;
+        t[p..p+2].copy_from_slice(&e.tag.to_le_bytes());
+        t[p+2..p+4].copy_from_slice(&e.kind.to_le_bytes());
+        t[p+4..p+8].copy_from_slice(&e.count.to_le_bytes());
+        if e.bytes.len()<=4 {
+            t[p+8..p+8+e.bytes.len()].copy_from_slice(&e.bytes);
+        } else {
+            // TIFF values with an offset start at an even byte address.
+            if t.len()%2!=0 {t.push(0);}
+            let data_offset=t.len() as u32;
+            t[p+8..p+12].copy_from_slice(&data_offset.to_le_bytes());
+            t.extend_from_slice(&e.bytes);
+        }
+    }
+    // The following initialized four-byte next-IFD pointer remains zero.
+}
+fn exif(date:Option<NaiveDate>,scan:Option<&ScanInfo>)->Vec<u8>{
+    let mut primary=Vec::new();
+    if let Some(scan)=scan {
+        if !scan.device.make.trim().is_empty(){primary.push(ascii_entry(0x010f,&scan.device.make));}
+        if !scan.device.model.trim().is_empty(){primary.push(ascii_entry(0x0110,&scan.device.model));}
+    }
+    primary.push(ascii_entry(0x0131,concat!("FotoScan ",env!("CARGO_PKG_VERSION"))));
+
+    let mut detailed=Vec::new();
+    if let Some(date)=date {
+        // Old paper photos usually have no known exposure time. Midnight
+        // is solely a compatibility placeholder for DateTimeOriginal.
+        detailed.push(ascii_entry(0x9003,&format!("{} 00:00:00",date.format("%Y:%m:%d"))));
+    }
+    if let Some(scan)=scan {
+        detailed.push(ascii_entry(0x9004,&scan.digitized.format("%Y:%m:%d %H:%M:%S").to_string()));
+    }
+    let exif_offset=8+2+12*(primary.len()+(if detailed.is_empty(){0}else{1}))+4;
+    if !detailed.is_empty() {
+        primary.push(IfdEntry{tag:0x8769,kind:4,count:1,bytes:(exif_offset as u32).to_le_bytes().to_vec()});
+    }
+    let data_start=if detailed.is_empty(){exif_offset}else{exif_offset+2+12*detailed.len()+4};
+    let mut t=vec![0u8;data_start];
+    t[..8].copy_from_slice(&[b'I',b'I',42,0,8,0,0,0]);
+    write_ifd(&mut t,8,&primary);
+    if !detailed.is_empty(){write_ifd(&mut t,exif_offset,&detailed);}
     let mut payload=b"Exif\0\0".to_vec();payload.extend_from_slice(&t);
     jpeg_segment(0xe1,&payload)
 }
 
-fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDate>)->Result<Vec<u8>,String> {
+fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDate>,scan:Option<&ScanInfo>)->Result<Vec<u8>,String> {
     let data=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->std::io::Result<Vec<u8>> {
         let mut encoder=mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
         encoder.set_size(img.width() as usize,img.height() as usize);
@@ -101,7 +144,7 @@ fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDate
         let n=u16::from_be_bytes([data[4],data[5]]) as usize;
         if n>=2 && 4+n<=data.len() {out.extend_from_slice(&data[2..4+n]);pos=4+n;}
     }
-    if let Some(date)=date {out.extend(exif(date));}
+    out.extend(exif(date,scan));
     out.extend_from_slice(&data[pos..]);
     Ok(out)
 }
@@ -163,7 +206,7 @@ pub fn export(
             let cropped=if half {crop_scaled(img,r,true)}else{crop(img,r)};
             let output_dpi=if half {Some(600)}else{o.dpi};
             let bytes=match o.format.as_str() {
-                "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date))?,
+                "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date),o.scan_info.as_ref())?,
                 "png"|"tif"=>{
                     let mut cursor=std::io::Cursor::new(Vec::new());
                     DynamicImage::ImageRgb8(cropped).write_to(&mut cursor,
@@ -189,7 +232,7 @@ mod tests {
     fn jpeg_has_date_and_resolution() {
         let d=parse_date("3.4.1985").unwrap().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
-        let bytes=encode_jpeg(&img,95,Some(600),Some(d)).unwrap();
+        let bytes=encode_jpeg(&img,95,Some(600),Some(d),None).unwrap();
         assert_eq!(image::load_from_memory(&bytes).unwrap().width(),32);
         assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
         let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
@@ -197,12 +240,50 @@ mod tests {
         assert_eq!(f.display_value().to_string(),"1985-04-03 00:00:00");
         assert!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).is_none());
     }
+    fn ascii_field(exif:&exif::Exif,tag:exif::Tag)->Vec<u8>{
+        let f=exif.get_field(tag,exif::In::PRIMARY).unwrap();
+        match &f.value {
+            exif::Value::Ascii(values)=>values[0].clone(),
+            other=>panic!("expected ASCII, got {other:?}"),
+        }
+    }
+    #[test]
+    fn scanner_metadata_follows_scan_and_preserves_original_date() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        let date=parse_date("6.5.2001").unwrap();
+        let scan=ScanInfo{device:crate::scanner::Device{id:"pixma:example".into(),make:"Canon".into(),model:"CanoScan LiDE 400".into()},
+            digitized:NaiveDate::from_ymd_opt(2026,12,25).unwrap().and_hms_opt(11,30,42).unwrap()};
+        let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(600),half_resolution:false,date,scan_info:Some(scan)};
+        let r=Region::from_rect(0.,0.,32.,32.);
+        export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+        for n in 1..=2{
+            let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{n:02}.jpg"))).unwrap();
+            let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!(ascii_field(&exif,exif::Tag::Make),b"Canon");
+            assert_eq!(ascii_field(&exif,exif::Tag::Model),b"CanoScan LiDE 400");
+            assert_eq!(ascii_field(&exif,exif::Tag::Software),concat!("FotoScan ",env!("CARGO_PKG_VERSION")).as_bytes());
+            assert_eq!(exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap().display_value().to_string(),"2001-05-06 00:00:00");
+            assert_eq!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).unwrap().display_value().to_string(),"2026-12-25 11:30:42");
+        }
+    }
+    #[test]
+    fn imported_image_has_no_invented_scanner_or_scan_date() {
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        let bytes=encode_jpeg(&img,95,None,parse_date("1.2.2003").unwrap(),None).unwrap();
+        let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
+        for tag in [exif::Tag::Make,exif::Tag::Model,exif::Tag::DateTimeDigitized] {
+            assert!(exif.get_field(tag,exif::In::PRIMARY).is_none());
+        }
+        assert_eq!(ascii_field(&exif,exif::Tag::Software),concat!("FotoScan ",env!("CARGO_PKG_VERSION")).as_bytes());
+    }
     #[test]
     fn half_resolution_export_updates_jpeg_density() {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(100,80,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(1200),half_resolution:true,date:parse_date("6.5.2001").unwrap()};
+            quality:95,dpi:Some(1200),half_resolution:true,scan_info:None,date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,100.,80.);
         export(&img,&[r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
         let bytes=std::fs::read(dir.path().join("Foto_20010506_01.jpg")).unwrap();
@@ -224,7 +305,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),half_resolution:false,date:parse_date("6.5.2001").unwrap()};
+            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,32.,32.);
         assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
         assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
@@ -263,7 +344,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),half_resolution:false,date:None};
+            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:None};
         let r=Region::from_rect(0.,0.,32.,32.);
         let before=Local::now().date_naive();
         let mut files=Vec::new();
@@ -286,7 +367,7 @@ mod tests {
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let r=Region::from_rect(0.,0.,32.,32.);
         let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-            quality:95,dpi:Some(600),half_resolution:false,date:parse_date("06.12.2010").unwrap()};
+            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:parse_date("06.12.2010").unwrap()};
         assert_eq!(export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
         assert!(dir.path().join("Foto_20101206_01.png").is_file());
         o.format="tif".into();

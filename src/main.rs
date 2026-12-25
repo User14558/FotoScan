@@ -18,7 +18,7 @@ use std::{
 
 enum Message {
     Devices(Vec<scanner::Device>),
-    Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>),
+    Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
     Regions(Vec<Region>),
     Status(String),
     Progress(f64),
@@ -32,6 +32,7 @@ struct View {
     regions: Vec<Region>,
     selected: Option<usize>,
     dpi: Option<u32>,
+    scan_info: Option<scanner::ScanInfo>,
     drag: Option<(f32,f32,f32,f32)>,
 }
 impl View {
@@ -103,6 +104,7 @@ struct Ui {
     cancel:Arc<AtomicBool>,
     tx:mpsc::Sender<Message>,
     saved_device:RefCell<String>,
+    devices:RefCell<Vec<scanner::Device>>,
 }
 fn button(text:&str)->gtk::Button {gtk::Button::with_label(text)}
 fn label(text:&str)->gtk::Label {
@@ -195,6 +197,7 @@ impl Ui {
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
             changing_angle:Cell::new(false),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
+            devices:RefCell::new(Vec::new()),
         });
         (ui,rx)
     }
@@ -258,17 +261,19 @@ impl Ui {
     fn scan(self:&Rc<Self>) {
         if self.busy.get(){return;}
         let Some(id)=self.device.active_id().map(|s|s.to_string())else{return;};
+        let Some(device)=self.devices.borrow().iter().find(|d|d.id==id).cloned()else{return;};
         let dpi=self.dpi();
         self.saved_device.replace(id.clone());self.save_settings();
         self.begin("Scan läuft …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
         std::thread::spawn(move|| {
+            let digitized=chrono::Local::now().naive_local();
             let m=match scanner::scan(&id,dpi,&cancel,|p| {let _=tx.send(Message::Progress(p*0.9));}) {
                 Ok(img)=>{
                     let _=tx.send(Message::Status("Fotos werden erkannt …".into()));
                     let regions=photos::detect(&img);
                     if cancel.load(Ordering::Acquire) {Message::Error("Scanverarbeitung abgebrochen.".into())}
-                    else{Message::Loaded(Arc::new(img),regions,Some(dpi))}
+                    else{Message::Loaded(Arc::new(img),regions,Some(dpi),Some(scanner::ScanInfo{device,digitized}))}
                 }
                 Err(e)=>Message::Error(e),
             };
@@ -284,7 +289,7 @@ impl Ui {
                 Ok(img)=>{
                     let img=img.into_rgb8();let regions=photos::detect(&img);
                     if cancel.load(Ordering::Acquire){Message::Error("Bildladen abgebrochen.".into())}
-                    else{Message::Loaded(Arc::new(img),regions,None)}
+                    else{Message::Loaded(Arc::new(img),regions,None,None)}
                 }
                 Err(e)=>Message::Error(format!("Bild konnte nicht geöffnet werden: {e}")),
             };
@@ -324,8 +329,8 @@ impl Ui {
     }
     fn export(self:&Rc<Self>) {
         if self.busy.get(){return;}
-        let (img,regions,dpi)={
-            let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi)
+        let (img,regions,dpi,scan_info)={
+            let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi,v.scan_info.clone())
         };
         let Some(img)=img else{return;};
         let date_text=self.date.text().trim().to_string();
@@ -335,7 +340,7 @@ impl Ui {
             Err(e)=>{self.status.set_text(&e);return;}
         };
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
-            format,quality:self.quality(),date,dpi,half_resolution:self.half_resolution.is_active()&&dpi==Some(1200)};
+            format,quality:self.quality(),date,dpi,scan_info,half_resolution:self.half_resolution.is_active()&&dpi==Some(1200)};
         if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
         self.save_settings();self.begin("Fotos werden gespeichert …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();
@@ -352,16 +357,17 @@ impl Ui {
         match m {
             Message::Devices(devices)=>{
                 self.device.remove_all();
-                for d in &devices {self.device.append(Some(&d.id),&format!("{}  ({})",d.name,d.id));}
+                for d in &devices {self.device.append(Some(&d.id),&format!("{}  ({})",d.name(),d.id));}
                 if !devices.is_empty()&&!self.device.set_active_id(Some(&self.saved_device.borrow())){self.device.set_active(Some(0));}
+                self.devices.replace(devices.clone());
                 self.end(&if devices.is_empty(){"Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.".into()}
                     else{format!("{} Scanner gefunden.",devices.len())},!devices.is_empty());
             },
-            Message::Loaded(img,regions,dpi)=>{
+            Message::Loaded(img,regions,dpi,scan_info)=>{
                 match preview_surface(&img) {
                     Ok(surface)=>{
                         let n=regions.len();let (w,h)=img.dimensions();
-                        *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,selected:if n>0{Some(0)}else{None},dpi,drag:None};
+                        *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,selected:if n>0{Some(0)}else{None},dpi,scan_info,drag:None};
                         self.end(&format!("{w} × {h} Pixel – {n} Fotos erkannt. Zuschnitt kontrollieren."),true);
                     }
                     Err(e)=>self.end(&e,false),

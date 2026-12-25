@@ -278,7 +278,7 @@ impl Ui {
     }
     fn update_scan_area_tooltip(&self){
         let text=if let Some(g)=self.scan_geometry.get(){
-            format!("Voll: gesamte Fläche. Halb (oben): volle Breite, halbe Höhe. Viertel (oben links): halbe Breite und Höhe.\nGewählt: {}. Maximale Fläche: {}.",
+            format!("Voll: gesamte Fläche. Halbe Höhe: volle Breite, obere Hälfte der Scanfläche.\nGewählt: {}. Maximale Fläche: {}.",
                 g.description(self.selected_scan_area()),g.description(scanner::ScanArea::Full))
         }else{"Der Scanner meldet keinen einstellbaren Scanbereich. Es wird seine Standardfläche verwendet.".into()};
         self.scan_area.set_tooltip_text(Some(&text));
@@ -290,8 +290,7 @@ impl Ui {
         self.scan_area.remove_all();
         self.scan_area.append(Some("full"),"Voll");
         if geometry.is_some(){
-            self.scan_area.append(Some("half"),"Halb (oben)");
-            self.scan_area.append(Some("quarter"),"Viertel (oben links)");
+            self.scan_area.append(Some("half"),"Halbe Höhe");
         }
         if !self.scan_area.set_active_id(Some(self.preferred_scan_area.get().id())){
             self.scan_area.set_active(Some(0));
@@ -844,7 +843,7 @@ mod ui_tests {
         assert!(!ui.scan.is_sensitive());
         assert!(!ui.scan_area.is_sensitive());
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert_eq!(ui.settings().scan_area,"quarter");
+        assert_eq!(ui.settings().scan_area,"half");
         ui.apply_scan_resolutions(&[150,300]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(300));
@@ -853,17 +852,18 @@ mod ui_tests {
         let geometry=scanner::parse_geometry(" -l 0..216mm [0]\n -t 0..297mm [0]\n -x 0..216mm [216]\n -y 0..297mm [297]").unwrap();
         ui.apply_scan_geometry(Some(geometry));ui.controls();
         assert!(ui.scan_area.is_sensitive());
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Quarter);
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
         assert!(ui.scan_area.set_active_id(Some("half")));
-        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halb (oben)");
+        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halbe Höhe");
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
         ui.apply_scan_geometry(None);ui.controls();
         assert!(!ui.scan_area.is_sensitive());
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert_eq!(ui.settings().scan_area,"quarter");
+        assert_eq!(ui.settings().scan_area,"half");
         ui.apply_scan_geometry(Some(geometry));ui.controls();
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Quarter);
-        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Viertel (oben links)");
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
+        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halbe Höhe");
+        assert!(!ui.scan_area.set_active_id(Some("quarter")));
         ui.apply_scan_resolutions(&[150,300,600,1200,2400,4800]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(1200));

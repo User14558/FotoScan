@@ -188,12 +188,11 @@ pub enum ScanArea {
     #[default]
     Full,
     Half,
-    Quarter,
 }
 impl ScanArea {
-    pub fn from_id(id:&str)->Self{match id{"half"=>Self::Half,"quarter"=>Self::Quarter,_=>Self::Full}}
-    pub fn id(self)->&'static str{match self{Self::Full=>"full",Self::Half=>"half",Self::Quarter=>"quarter"}}
-    fn fractions(self)->(f64,f64){match self{Self::Full=>(1.,1.),Self::Half=>(1.,0.5),Self::Quarter=>(0.5,0.5)}}
+    pub fn from_id(id:&str)->Self{match id{"half"|"quarter"=>Self::Half,_=>Self::Full}}
+    pub fn id(self)->&'static str{match self{Self::Full=>"full",Self::Half=>"half"}}
+    fn fractions(self)->(f64,f64){match self{Self::Full=>(1.,1.),Self::Half=>(1.,0.5)}}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 enum GeometryUnit{Mm,Pixels}
@@ -222,9 +221,9 @@ impl Geometry {
         if [self.left,self.top,self.right,self.bottom].iter().any(|r|{
             !r.min.is_finite()||!r.max.is_finite()||!r.step.is_finite()||r.max<r.min||r.step<0.||r.unit!=self.right.unit
         })||self.right.max<=self.left.min||self.bottom.max<=self.top.min{return false;}
-        let (w,h)=self.size(ScanArea::Quarter);
+        let (w,h)=self.size(ScanArea::Half);
         let (fw,fh)=self.size(ScanArea::Full);
-        w.is_finite()&&h.is_finite()&&fw.is_finite()&&fh.is_finite()&&w>0.&&h>0.&&w<fw&&h<fh
+        w.is_finite()&&h.is_finite()&&fw.is_finite()&&fh.is_finite()&&w>0.&&h>0.&&w==fw&&h<fh
     }
     fn size(self,area:ScanArea)->(f64,f64){
         let (fx,fy)=area.fractions();
@@ -281,11 +280,8 @@ pub(crate) fn parse_geometry(help:&str)->Option<Geometry>{
     if left.unit!=right.unit||top.unit!=right.unit||bottom.unit!=right.unit
         ||right.max<=left.min||bottom.max<=top.min{return None;}
     let geometry=Geometry{left,top,right,bottom};
-    // Only advertise all area choices if the driver supports a useful quarter.
-    let (w,h)=geometry.size(ScanArea::Quarter);
-    let (full_w,full_h)=geometry.size(ScanArea::Full);
-    if w<=0.||h<=0.||w>=full_w||h>=full_h{return None;}
-    Some(geometry)
+    // Full and half height use the same width; only the height changes.
+    geometry.valid().then_some(geometry)
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -458,8 +454,8 @@ mod tests {
         assert_eq!(reported_resolution(help),Some(75));
         let g=parse_geometry(help).unwrap();
         assert_eq!(g.size(ScanArea::Full),(216.069,297.01));
-        let (w,h)=g.size(ScanArea::Quarter);
-        assert!((w-108.0345).abs()<0.00001);
+        let (w,h)=g.size(ScanArea::Half);
+        assert!((w-216.069).abs()<0.00001);
         assert!((h-148.505).abs()<0.00001);
         assert_eq!(parse_resolutions(" --resolution auto|75|150|300dpi [75]",600),vec![75,150,300]);
         assert_eq!(parse_resolutions(" --resolution auto|150..600dpi (in steps of 150) [300]",600),vec![150,300,600]);
@@ -480,8 +476,9 @@ mod tests {
         let g=parse_geometry(help).unwrap();
         assert_eq!(g.size(ScanArea::Full),(216.,297.));
         assert_eq!(g.size(ScanArea::Half),(216.,148.5));
-        assert_eq!(g.size(ScanArea::Quarter),(108.,148.5));
-        assert_eq!(g.args(ScanArea::Quarter).unwrap(),["-l","0","-t","0","-x","108","-y","148.5"]);
+        assert_eq!(g.args(ScanArea::Half).unwrap(),["-l","0","-t","0","-x","216","-y","148.5"]);
+        assert_eq!(ScanArea::from_id("quarter"),ScanArea::Half);
+        assert_eq!(ScanArea::from_id("quarter").id(),"half");
     }
     #[test]
     fn scan_area_handles_nonzero_origins_steps_and_unsupported_geometry(){
@@ -489,13 +486,12 @@ mod tests {
         let g=parse_geometry(help).unwrap();
         assert_eq!(g.size(ScanArea::Full),(218.,300.));
         assert_eq!(g.size(ScanArea::Half),(218.,150.));
-        assert_eq!(g.size(ScanArea::Quarter),(110.,150.));
         assert_eq!(g.args(ScanArea::Half).unwrap(),["-l","2","-t","4","-x","218","-y","150"]);
         assert!(parse_geometry(&help.replace("[150]","[inactive]")).is_none());
         assert!(area_arguments(None,ScanArea::Full).unwrap().is_empty());
-        assert!(area_arguments(None,ScanArea::Quarter).is_err());
+        assert!(area_arguments(None,ScanArea::Half).is_err());
         let px=parse_geometry(" -l 0..800pel [0]\n -t 0..1200pel [0]\n -x 0..800pel [800]\n -y 0..1200pel [1200]").unwrap();
-        assert_eq!(px.size(ScanArea::Quarter),(400.,600.));
+        assert_eq!(px.size(ScanArea::Half),(800.,600.));
     }
     #[test]
     #[ignore="requires the SANE virtual test backend"]
@@ -509,11 +505,8 @@ mod tests {
         }else{caps.geometry};
         let full=scan("test:0",dpi,ScanArea::Full,geometry,&cancel,|_|{}).unwrap();
         let half=scan("test:0",dpi,ScanArea::Half,geometry,&cancel,|_|{}).unwrap();
-        let quarter=scan("test:0",dpi,ScanArea::Quarter,geometry,&cancel,|_|{}).unwrap();
         assert_eq!(full.width(),half.width());
         assert!(full.height().abs_diff(half.height()*2)<=2);
-        assert!(full.width().abs_diff(quarter.width()*2)<=2);
-        assert!(full.height().abs_diff(quarter.height()*2)<=2);
     }
     fn record(id:&str,make:&str,model:&str)->String{
         format!("{DEVICE_BEGIN}{id}\t{make}\t{model}{DEVICE_END}\n")

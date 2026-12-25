@@ -34,7 +34,7 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build das Artifact herunterladen, entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.0-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
 
 ```bash
 tar -xzf FotoScan-v0.1.0-Linux-x64.tar.gz

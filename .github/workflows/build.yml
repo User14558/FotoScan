@@ -44,8 +44,8 @@ jobs:
           install -m 644 assets/io.github.User14558.FotoScan.desktop "dist/$name/"
           install -m 644 README.md "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
-          name: FotoScan-v${{ env.VERSION }}-Linux-x64
           path: dist/FotoScan-v${{ env.VERSION }}-Linux-x64.tar.gz
+          archive: false
           if-no-files-found: error

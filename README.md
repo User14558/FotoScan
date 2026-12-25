@@ -4,12 +4,12 @@
 
 FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Benutzeroberfläche verwendet GTK4. Der Canon CanoScan LiDE 400 ist das erste Zielgerät; es wird kein Canon-spezifischer Treiber eingebaut.
 
-**Entwicklungsstand: v0.1.10**
+**Entwicklungsstand: v0.1.11**
 
 ## Funktionen
 
 - SANE-Scanner über USB oder Netzwerk suchen und auswählen; fremde Backend-Ausgaben (z. B. HTML) werden bei der Geräteerkennung ignoriert. Die Scanauflösungen werden für den ausgewählten Scanner im Farbmodus von SANE abgefragt; die höchste angebotene Auflösung richtet sich nach dem vom Backend gemeldeten Maximum. Die bevorzugte Auflösung (anfangs 600 dpi) wird beim Gerätewechsel beibehalten, soweit verfügbar, sonst auf eine passende verfügbare Stufe abgesenkt.
-- Verlustfreien Farbescan über `scanimage` im Hintergrund erstellen. Scanbereich **Voll**, **½ – oben** (volle Breite, halbe Höhe) oder **¼ – oben links** (halbe Breite, halbe Höhe). Die Anzeige von automatischen SANE-Optionen (`auto|` bzw. `auto||`, beispielsweise beim Canon-pixma-Backend) wird bei der Ermittlung der Auflösungen und Scanfläche berücksichtigt. Die maximale Fläche wird aus den SANE-Geometrieoptionen ermittelt und bei der gewählten Auflösung vor jedem Scan erneut geprüft. Die Auswahl wird gespeichert; bei fehlender auswertbarer Geometrie ist nur die Standardfläche des Scanners verfügbar.
+- Verlustfreien Farbescan über `scanimage` im Hintergrund erstellen. Scanbereich **Voll**, **Halb (oben)** (volle Breite, halbe Höhe) oder **Viertel (oben links)** (halbe Breite, halbe Höhe). Die Anzeige von automatischen SANE-Optionen (`auto|` bzw. `auto||`, beispielsweise beim Canon-pixma-Backend) wird bei der Ermittlung der Auflösungen und Scanfläche berücksichtigt. Die maximale Fläche wird aus den SANE-Geometrieoptionen ermittelt. Auflösungen und Scanfläche werden pro Scanner-ID dauerhaft gespeichert und ohne neue Geräteabfrage wiederverwendet. Bei pixelbasierter Geometrie werden bisher unbekannte Auflösungsstufen einmalig abgefragt und ebenfalls gespeichert. Die Auswahl wird gespeichert; bei fehlender auswertbarer Geometrie ist nur die Standardfläche des Scanners verfügbar.
 - Ein vorhandenes Scanbild (JPEG, PNG, TIFF, PNM) öffnen, auch ohne Scanner.
 - Mehrere Fotos in einem Scanbild erkennen (auch am Bildrand) und deren geneigte Rechteckgrenzen anzeigen.
 - Bereiche manuell durch Aufziehen ergänzen, durch Anklicken auswählen und einzeln löschen.
@@ -35,11 +35,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.10-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.11-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.10-Linux-x64.tar.gz
-cd FotoScan-v0.1.10-Linux-x64
+tar -xzf FotoScan-v0.1.11-Linux-x64.tar.gz
+cd FotoScan-v0.1.11-Linux-x64
 ./FotoScan
 ```
 
@@ -59,9 +59,9 @@ Die Nummerierung richtet sich nach den vorhandenen JPG-, JPEG-, PNG-, TIF- und T
 
 ## Hinweise zum ersten Entwicklungsstand
 
-Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für die Kantenerkennung und als Ausgangspunkt für Zuschnitt und Export verwendet. Der Randbeschnitt wird vor der Lanczos3-Interpolation und Verkleinerung in Originalpixel umgerechnet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.10 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
+Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für die Kantenerkennung und als Ausgangspunkt für Zuschnitt und Export verwendet. Der Randbeschnitt wird vor der Lanczos3-Interpolation und Verkleinerung in Originalpixel umgerechnet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.11 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
 
-Die Geräteoptionen können sich je nach Scanner unterscheiden. Das Auflösungsmaximum bezeichnet die vom SANE-Backend für Farbscans angebotene Auflösung, nicht zwingend die optische Hardware-Auflösung. Sehr hohe Auflösungen benötigen erheblich mehr Arbeitsspeicher, temporären Plattenplatz und Zeit. Wenn sich keine Scanauflösungen abfragen lassen, bleibt Scannen deaktiviert; über Scanner suchen kann die Abfrage wiederholt werden. Die Flächen werden anhand der gemeldeten SANE-Koordinaten und ggf. der Schrittweite berechnet, nicht anhand eines fest hinterlegten A4-Formats. Die vom Sensor definierte obere linke Ecke kann beim Blick auf die Glasfläche gespiegelt erscheinen. Die verbesserte Randerkennung sollte an realen Scanbildern kontrolliert werden.
+Die Geräteoptionen können sich je nach Scanner unterscheiden. **Scanner suchen** aktualisiert die Geräteübersicht und verwirft die gespeicherten Eigenschaften der gefundenen Scanner, damit sie bei Auswahl einmalig neu gelesen werden. Beim Programmstart wird nur die Geräteübersicht abgefragt; bereits bekannte Eigenschaften werden aus `scanner-cache.json` im Konfigurationsordner geladen. Beim eigentlichen Scan findet keine zusätzliche Eigenschaftenabfrage statt. Das Auflösungsmaximum bezeichnet die vom SANE-Backend für Farbscans angebotene Auflösung, nicht zwingend die optische Hardware-Auflösung. Sehr hohe Auflösungen benötigen erheblich mehr Arbeitsspeicher, temporären Plattenplatz und Zeit. Wenn sich keine Scanauflösungen abfragen lassen, bleibt Scannen deaktiviert; über Scanner suchen kann die Abfrage wiederholt werden. Die Flächen werden anhand der gemeldeten SANE-Koordinaten und ggf. der Schrittweite berechnet, nicht anhand eines fest hinterlegten A4-Formats. Die vom Sensor definierte obere linke Ecke kann beim Blick auf die Glasfläche gespiegelt erscheinen. Die verbesserte Randerkennung sollte an realen Scanbildern kontrolliert werden.
 
 ## Lokaler Build
 

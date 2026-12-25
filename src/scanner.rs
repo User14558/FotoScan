@@ -1,4 +1,5 @@
 use image::RgbImage;
+use serde::{Deserialize,Serialize};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -194,9 +195,9 @@ impl ScanArea {
     pub fn id(self)->&'static str{match self{Self::Full=>"full",Self::Half=>"half",Self::Quarter=>"quarter"}}
     fn fractions(self)->(f64,f64){match self{Self::Full=>(1.,1.),Self::Half=>(1.,0.5),Self::Quarter=>(0.5,0.5)}}
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 enum GeometryUnit{Mm,Pixels}
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 struct Range{
     min:f64,
     max:f64,
@@ -213,9 +214,18 @@ impl Range {
         }else{value}
     }
 }
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 pub struct Geometry{left:Range,top:Range,right:Range,bottom:Range}
 impl Geometry {
+    pub fn is_pixels(self)->bool{self.right.unit==GeometryUnit::Pixels}
+    pub fn valid(self)->bool{
+        if [self.left,self.top,self.right,self.bottom].iter().any(|r|{
+            !r.min.is_finite()||!r.max.is_finite()||!r.step.is_finite()||r.max<r.min||r.step<0.||r.unit!=self.right.unit
+        })||self.right.max<=self.left.min||self.bottom.max<=self.top.min{return false;}
+        let (w,h)=self.size(ScanArea::Quarter);
+        let (fw,fh)=self.size(ScanArea::Full);
+        w.is_finite()&&h.is_finite()&&fw.is_finite()&&fh.is_finite()&&w>0.&&h>0.&&w<fw&&h<fh
+    }
     fn size(self,area:ScanArea)->(f64,f64){
         let (fx,fy)=area.fractions();
         let x=self.left.min;let y=self.top.min;
@@ -278,10 +288,27 @@ pub(crate) fn parse_geometry(help:&str)->Option<Geometry>{
     Some(geometry)
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Capabilities{
     pub resolutions:Vec<u32>,
     pub geometry:Option<Geometry>,
+    // The device's current DPI at the time the geometry was reported.
+    pub geometry_dpi:Option<u32>,
+}
+impl Capabilities{
+    pub fn valid(&self)->bool{
+        !self.resolutions.is_empty()&&self.resolutions.iter().all(|&dpi|(1..=65535).contains(&dpi))
+            &&self.resolutions.windows(2).all(|p|p[0]<p[1])
+            &&self.geometry.is_none_or(|g|g.valid())
+    }
+}
+fn reported_resolution(help:&str)->Option<u32>{
+    help.lines().map(str::trim).filter_map(|line|{
+        let rest=line.strip_prefix("--resolution")?;
+        if !rest.starts_with(char::is_whitespace)||rest.contains("[inactive]"){return None;}
+        let value=rest.split_once('[')?.1.split_once(']')?.0.trim().trim_end_matches("dpi").trim().parse::<f64>().ok()?;
+        if value.is_finite()&&(1.0..=65535.).contains(&value)&&(value-value.round()).abs()<1e-6{Some(value.round() as u32)}else{None}
+    }).next()
 }
 
 // A network backend can emit HTML or non-UTF-8 diagnostics ahead of the
@@ -323,7 +350,12 @@ pub fn capabilities(device:&str,preferred:u32,cancel:&AtomicBool)->Result<Capabi
         let detail=reported.map(|line|format!(" Gemeldete Option: {line}")).unwrap_or_else(||" Keine --resolution-Option gemeldet.".into());
         return Err(format!("Der Scanner meldet keine auswertbaren Farbscan-Auflösungen.{detail} Bitte Scanner erneut suchen."));
     }
-    Ok(Capabilities{resolutions,geometry:parse_geometry(&help)})
+    Ok(Capabilities{resolutions,geometry:parse_geometry(&help),geometry_dpi:reported_resolution(&help)})
+}
+
+pub fn geometry_at_dpi(device:&str,dpi:u32,cancel:&AtomicBool)->Result<Option<Geometry>,String>{
+    let help=help_options(device,Some(dpi),cancel)?;
+    Ok(parse_geometry(&help))
 }
 
 fn area_arguments(geometry:Option<Geometry>,area:ScanArea)->Result<Vec<String>,String>{
@@ -339,13 +371,11 @@ pub fn scan(
     device: &str,
     dpi: u32,
     area: ScanArea,
+    geometry: Option<Geometry>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f64),
 ) -> Result<RgbImage, String> {
-    // Capabilities can change with resolution (especially pixel-based
-    // geometry). Refresh the actual limits before sending scan commands.
-    let help=help_options(device,Some(dpi),cancel)?;
-    let geometry=parse_geometry(&help);
+    // Use the scanner-specific cached geometry. Do not query --help here.
     let area_args=area_arguments(geometry,area)?;
     if cancel.load(Ordering::Acquire){return Err("Scan abgebrochen.".into());}
     let data = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -374,7 +404,7 @@ pub fn scan(
         }
     })?;
     if !status.success() {
-        return Err(format!("Scan fehlgeschlagen: {}", read_text(&mut read_log).trim()));
+        return Err(format!("Scan fehlgeschlagen: {}. Falls sich Scanner-Eigenschaften geändert haben, bitte Scanner suchen.", read_text(&mut read_log).trim()));
     }
     if cancel.load(Ordering::Acquire) {
         return Err("Scan abgebrochen.".into());
@@ -425,6 +455,7 @@ mod tests {
         let help="  Scan mode:\n    --resolution auto||75|150|300|600|1200|2400|4800dpi [75]\n    --mode auto|Color|Gray|Lineart [Color]\n  Geometry:\n    -l auto|0..216.069mm [0]\n    -t auto|0..297.01mm [0]\n    -x auto|0..216.069mm [216.069]\n    -y auto|0..297.01mm [297.01]";
         let resolutions=parse_resolutions(help,600);
         assert_eq!(resolutions,vec![75,150,300,600,1200,2400,4800]);
+        assert_eq!(reported_resolution(help),Some(75));
         let g=parse_geometry(help).unwrap();
         assert_eq!(g.size(ScanArea::Full),(216.069,297.01));
         let (w,h)=g.size(ScanArea::Quarter);
@@ -473,9 +504,12 @@ mod tests {
         let caps=capabilities("test:0",50,&cancel).unwrap();
         assert!(caps.geometry.is_some(),"missing geometry: {:?}",caps);
         let dpi=*caps.resolutions.iter().min_by_key(|&&d|d.abs_diff(50)).unwrap();
-        let full=scan("test:0",dpi,ScanArea::Full,&cancel,|_|{}).unwrap();
-        let half=scan("test:0",dpi,ScanArea::Half,&cancel,|_|{}).unwrap();
-        let quarter=scan("test:0",dpi,ScanArea::Quarter,&cancel,|_|{}).unwrap();
+        let geometry=if caps.geometry.is_some_and(|g|g.is_pixels())&&caps.geometry_dpi!=Some(dpi){
+            geometry_at_dpi("test:0",dpi,&cancel).unwrap()
+        }else{caps.geometry};
+        let full=scan("test:0",dpi,ScanArea::Full,geometry,&cancel,|_|{}).unwrap();
+        let half=scan("test:0",dpi,ScanArea::Half,geometry,&cancel,|_|{}).unwrap();
+        let quarter=scan("test:0",dpi,ScanArea::Quarter,geometry,&cancel,|_|{}).unwrap();
         assert_eq!(full.width(),half.width());
         assert!(full.height().abs_diff(half.height()*2)<=2);
         assert!(full.width().abs_diff(quarter.width()*2)<=2);

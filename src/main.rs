@@ -836,14 +836,14 @@ mod ui_tests {
         let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan.Test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
-        let cfg=Settings{dpi:1200,output_dpi:600,scan_area:"quarter".into(),date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings{dpi:1200,output_dpi:600,scan_area:"unknown".into(),date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
         ui.controls();
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());
         assert!(!ui.scan_area.is_sensitive());
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert_eq!(ui.settings().scan_area,"half");
+        assert_eq!(ui.settings().scan_area,"full");
         ui.apply_scan_resolutions(&[150,300]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(300));
@@ -852,10 +852,13 @@ mod ui_tests {
         let geometry=scanner::parse_geometry(" -l 0..216mm [0]\n -t 0..297mm [0]\n -x 0..216mm [216]\n -y 0..297mm [297]").unwrap();
         ui.apply_scan_geometry(Some(geometry));ui.controls();
         assert!(ui.scan_area.is_sensitive());
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
+        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
         assert!(ui.scan_area.set_active_id(Some("half")));
         assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halbe Höhe");
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
+        // The real changed handler saves this preference. The test drives
+        // the widgets directly without connecting signals or writing config.
+        ui.preferred_scan_area.set(ui.selected_scan_area());
         ui.apply_scan_geometry(None);ui.controls();
         assert!(!ui.scan_area.is_sensitive());
         assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);

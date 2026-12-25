@@ -190,7 +190,7 @@ pub enum ScanArea {
     Half,
 }
 impl ScanArea {
-    pub fn from_id(id:&str)->Self{match id{"half"|"quarter"=>Self::Half,_=>Self::Full}}
+    pub fn from_id(id:&str)->Self{match id{"half"=>Self::Half,_=>Self::Full}}
     pub fn id(self)->&'static str{match self{Self::Full=>"full",Self::Half=>"half"}}
     fn fractions(self)->(f64,f64){match self{Self::Full=>(1.,1.),Self::Half=>(1.,0.5)}}
 }
@@ -477,8 +477,8 @@ mod tests {
         assert_eq!(g.size(ScanArea::Full),(216.,297.));
         assert_eq!(g.size(ScanArea::Half),(216.,148.5));
         assert_eq!(g.args(ScanArea::Half).unwrap(),["-l","0","-t","0","-x","216","-y","148.5"]);
-        assert_eq!(ScanArea::from_id("quarter"),ScanArea::Half);
-        assert_eq!(ScanArea::from_id("quarter").id(),"half");
+        assert_eq!(ScanArea::from_id("quarter"),ScanArea::Full);
+        assert_eq!(ScanArea::from_id("unknown").id(),"full");
     }
     #[test]
     fn scan_area_handles_nonzero_origins_steps_and_unsupported_geometry(){

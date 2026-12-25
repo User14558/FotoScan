@@ -40,7 +40,22 @@ struct DustSeries {
 }
 struct Comparison {
     original:cairo::ImageSurface,
-    detail:Option<(cairo::ImageSurface,cairo::ImageSurface,(f64,f64))>,
+    details:Rc<dust::Details>,
+    position:Rc<Cell<usize>>,
+}
+struct DetailDialog{
+    window:gtk::Window,
+    #[cfg(test)]
+    previous:gtk::Button,
+    #[cfg(test)]
+    next:gtk::Button,
+    #[cfg(test)]
+    counter:gtk::Label,
+}
+struct DetailSurfaces{
+    before:cairo::ImageSurface,
+    after:cairo::ImageSurface,
+    mark:(f64,f64,f64,f64),
 }
 #[derive(Default)]
 struct View {
@@ -272,7 +287,7 @@ impl Ui {
         compare.set_tooltip_text(Some("Vergleicht die Vorschau mit dem unbereinigten ersten Scan. Gespeichert wird immer das korrigierte Bild."));
         compare.set_visible(false);
         let compare_detail=button("Korrekturdetail");
-        compare_detail.set_tooltip_text(Some("Vorher/Nachher-Ausschnitt einer korrigierten Stelle in Originalauflösung"));
+        compare_detail.set_tooltip_text(Some("Alle Korrekturstellen mit Vorher/Nachher-Ausschnitten durchblättern"));
         compare_detail.set_visible(false);
         let caption_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
         caption_row.append(&caption);caption_row.append(&compare);caption_row.append(&compare_detail);
@@ -570,7 +585,7 @@ impl Ui {
         self.rotate_right.set_sensitive(editable&&selected.is_some());self.angle.set_sensitive(editable&&selected.is_some());
         self.compare.set_visible(self.comparison.borrow().is_some());
         self.compare.set_sensitive(editable);
-        self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|c.detail.is_some()));
+        self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|!c.details.is_empty()));
         self.compare_detail.set_sensitive(editable);
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
@@ -623,26 +638,87 @@ impl Ui {
         self.progress.set_text(Some(&format!("{}/3 Scans",step-1)));
     }
     fn show_comparison_detail(&self){
-        let Some((before,after,position))=self.comparison.borrow().as_ref().and_then(|c|c.detail.clone())else{return;};
-        let dialog=gtk::Window::builder().title("Staubentfernung – Korrekturdetail")
+        if let Some(dialog)=self.comparison_dialog(){dialog.window.present();}
+    }
+    fn comparison_dialog(&self)->Option<DetailDialog>{
+        let (details,position)={
+            let compare=self.comparison.borrow();
+            let c=compare.as_ref()?;
+            (c.details.clone(),c.position.clone())
+        };
+        let corrected=self.view.borrow().image.clone()?;
+        let n=details.len();
+        if n==0{return None;}
+        let dialog=gtk::Window::builder().title("Staubentfernung – Korrekturdetails")
             .transient_for(&self.window).modal(true).resizable(false).build();
-        let root=gtk::Box::new(gtk::Orientation::Horizontal,12);margin(&root,12);
-        for (name,surface) in [("Original",before),("Korrigiert",after)]{
+        let root=gtk::Box::new(gtk::Orientation::Vertical,12);margin(&root,12);
+        let images=gtk::Box::new(gtk::Orientation::Horizontal,12);
+        let state:Rc<RefCell<Option<DetailSurfaces>>>=Rc::new(RefCell::new(None));
+        let mut areas=Vec::new();
+        for (name,use_original) in [("Original",true),("Korrigiert",false)]{
             let col=gtk::Box::new(gtk::Orientation::Vertical,6);
             col.append(&label(name));
             let area=gtk::DrawingArea::new();
-            area.set_content_width(surface.width()*2);area.set_content_height(surface.height()*2);
+            area.set_content_width(160.min(corrected.width()) as i32*2);
+            area.set_content_height(160.min(corrected.height()) as i32*2);
+            let current=state.clone();
             area.set_draw_func(move|_,cr,_,_|{
-                cr.scale(2.,2.);
-                let pattern=cairo::SurfacePattern::create(&surface);
-                pattern.set_filter(cairo::Filter::Nearest);let _=cr.set_source(&pattern);let _=cr.paint();
-                // Mark the same sample pixel in both crops; do not paint over it.
-                cr.set_source_rgb(1.,0.82,0.16);cr.set_line_width(0.5);
-                cr.rectangle(position.0-8.,position.1-8.,16.,16.);let _=cr.stroke();
+                if let Some(detail)=current.borrow().as_ref(){
+                    let surface=if use_original{&detail.before}else{&detail.after};
+                    cr.scale(2.,2.);
+                    let pattern=cairo::SurfacePattern::create(surface);
+                    pattern.set_filter(cairo::Filter::Nearest);let _=cr.set_source(&pattern);let _=cr.paint();
+                    cr.set_source_rgb(1.,0.82,0.16);cr.set_line_width(0.5);
+                    let (x,y,w,h)=detail.mark;
+                    cr.rectangle(x,y,w,h);let _=cr.stroke();
+                }
             });
-            col.append(&area);root.append(&col);
+            col.append(&area);images.append(&col);areas.push(area);
         }
-        dialog.set_child(Some(&root));dialog.present();
+        root.append(&images);
+        let navigation=gtk::Box::new(gtk::Orientation::Horizontal,8);
+        let previous=button("← Zurück");
+        let counter=label("");counter.set_xalign(0.5);counter.set_hexpand(true);
+        let next=button("Weiter →");
+        navigation.append(&previous);navigation.append(&counter);navigation.append(&next);
+        root.append(&navigation);
+        dialog.set_child(Some(&root));
+
+        // Weak widget references avoid a signal-handler cycle that could
+        // otherwise keep the entire corrected scan alive after closing.
+        let (pw,nw,cw)=(previous.downgrade(),next.downgrade(),counter.downgrade());
+        let aw:Vec<_>=areas.iter().map(|area|area.downgrade()).collect();
+        let current=position.clone();
+        let render=Rc::new(move|index:usize|{
+            let index=index.min(n-1);
+            current.set(index);
+            let surfaces=details.patch(&corrected,index).and_then(|patch|{
+                Some(DetailSurfaces{before:surface_from_rgb(&patch.before).ok()?,after:surface_from_rgb(&patch.after).ok()?,mark:patch.mark})
+            });
+            let success=surfaces.is_some();
+            state.replace(surfaces);
+            if let Some(p)=pw.upgrade(){p.set_sensitive(index>0);}
+            if let Some(next)=nw.upgrade(){next.set_sensitive(index+1<n);}
+            if let Some(c)=cw.upgrade(){
+                c.set_text(&format!("{} von {}{}",index+1,n,if success{""}else{" – Detail nicht verfügbar"}));
+            }
+            for area in &aw{if let Some(area)=area.upgrade(){area.queue_draw();}}
+        });
+        let show=render.clone();let p=position.clone();
+        previous.connect_clicked(move|_|{if p.get()>0{show(p.get()-1);}});
+        let show=render.clone();let p=position.clone();
+        next.connect_clicked(move|_|{if p.get()+1<n{show(p.get()+1);}});
+        // Make cursor keys convenient when reviewing many corrections.
+        let controller=gtk::EventControllerKey::new();
+        let show=render.clone();let p=position.clone();
+        controller.connect_key_pressed(move|_,key,_,_|{
+            if key==gtk::gdk::Key::Left{if p.get()>0{show(p.get()-1);}glib::Propagation::Stop}
+            else if key==gtk::gdk::Key::Right{if p.get()+1<n{show(p.get()+1);}glib::Propagation::Stop}
+            else{glib::Propagation::Proceed}
+        });
+        dialog.add_controller(controller);
+        render(position.get());
+        Some(DetailDialog{window:dialog,#[cfg(test)]previous,#[cfg(test)]next,#[cfg(test)]counter})
     }
     fn scan(self:&Rc<Self>) {
         if self.busy.get(){return;}
@@ -865,15 +941,7 @@ impl Ui {
                         let series=self.dust_series.borrow_mut().take();
                         if let Some(series)=series{
                             let original=self.view.borrow_mut().preview.take();
-                            let detail=outcome.example.and_then(|(x,y)|{
-                                let (w,h)=(160.min(outcome.image.width()),160.min(outcome.image.height()));
-                                let l=x.saturating_sub(w/2).min(outcome.image.width()-w);
-                                let t=y.saturating_sub(h/2).min(outcome.image.height()-h);
-                                let a=image::imageops::crop_imm(&*series.reference.image,l,t,w,h).to_image();
-                                let b=image::imageops::crop_imm(&outcome.image,l,t,w,h).to_image();
-                                Some((surface_from_rgb(&a).ok()?,surface_from_rgb(&b).ok()?,((x-l) as f64+0.5,(y-t) as f64+0.5)))
-                            });
-                            self.comparison.replace(original.map(|original|Comparison{original,detail}));
+                            self.comparison.replace(original.map(|original|Comparison{original,details:Rc::new(outcome.details),position:Rc::new(Cell::new(0))}));
                             self.compare.set_active(false);
                             let n=series.reference.regions.len();
                             *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,selected:if n>0{Some(0)}else{None},dpi:Some(series.dpi),scan_info:Some(series.info),drag:None};
@@ -1263,14 +1331,34 @@ mod ui_tests {
         ui.cancel_operation();
         assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
         ui.receive(Message::DustFirst(first.clone(),600,info));
-        let mut corrected=(*first.image).clone();corrected.put_pixel(16,16,image::Rgb([11,22,33]));
-        ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:1,spots:1,example:Some((16,16))}));
+        let mut corrected=(*first.image).clone();
+        corrected.put_pixel(16,16,image::Rgb([11,22,33]));
+        corrected.put_pixel(23,24,image::Rgb([44,55,66]));
+        let details=dust::Details::new(vec![
+            dust::Spot{left:16,top:16,right:16,bottom:16},
+            dust::Spot{left:23,top:24,right:23,bottom:24},
+        ],vec![(16*32+16,[80,90,100]),(24*32+23,[80,90,100])]);
+        ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:2,spots:2,details}));
         assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
         // The Xvfb test does not present this window. Check the widget's
         // own visibility property rather than effective ancestor visibility.
-        assert!(ui.comparison.borrow().as_ref().is_some_and(|c|c.detail.is_some()));
+        assert_eq!(ui.comparison.borrow().as_ref().unwrap().details.len(),2);
         assert!(ui.compare.property::<bool>("visible"));
         assert!(ui.compare_detail.property::<bool>("visible"));
+        let detail=ui.comparison_dialog().unwrap();
+        assert_eq!(detail.counter.text().as_str(),"1 von 2");
+        assert!(!detail.previous.is_sensitive());assert!(detail.next.is_sensitive());
+        detail.next.emit_by_name::<()>("clicked",&[]);
+        assert_eq!(detail.counter.text().as_str(),"2 von 2");
+        assert!(detail.previous.is_sensitive());assert!(!detail.next.is_sensitive());
+        detail.previous.emit_by_name::<()>("clicked",&[]);
+        assert_eq!(detail.counter.text().as_str(),"1 von 2");
+        detail.next.emit_by_name::<()>("clicked",&[]);
+        detail.window.close();
+        // Reopening retains the last position, until a new scan arrives.
+        let reopened=ui.comparison_dialog().unwrap();
+        assert_eq!(reopened.counter.text().as_str(),"2 von 2");
+        reopened.window.close();
         ui.compare.set_active(true);
         assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
         ui.window.close();

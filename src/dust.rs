@@ -46,11 +46,65 @@ pub struct Registered{
     pub image:Arc<RgbImage>,
     matches:Vec<Match>,
 }
+#[derive(Clone,Copy,Debug)]
+pub struct Spot{
+    pub left:u32,pub top:u32,pub right:u32,pub bottom:u32,
+}
+pub struct DetailPatch{
+    pub before:RgbImage,
+    pub after:RgbImage,
+    pub mark:(f64,f64,f64,f64),
+}
+/// Sparse undo information: retain the original value of only the pixels
+/// that were actually changed. Recreate any before/after crop on demand,
+/// without keeping another entire high-resolution scan in memory.
+pub struct Details{
+    spots:Vec<Spot>,
+    changes:Vec<(u32,[u8;3])>,
+}
+impl Details{
+    pub(crate) fn new(spots:Vec<Spot>,mut changes:Vec<(u32,[u8;3])>)->Self{
+        changes.sort_unstable_by_key(|p|p.0);
+        changes.dedup_by_key(|p|p.0);
+        Self{spots,changes}
+    }
+    pub fn len(&self)->usize{self.spots.len()}
+    pub fn is_empty(&self)->bool{self.spots.is_empty()}
+    pub fn patch(&self,corrected:&RgbImage,index:usize)->Option<DetailPatch>{
+        let spot=*self.spots.get(index)?;
+        let (w,h)=(160.min(corrected.width()),160.min(corrected.height()));
+        if w==0||h==0{return None;}
+        let (x,y)=(spot.left+(spot.right-spot.left)/2,spot.top+(spot.bottom-spot.top)/2);
+        let l=x.saturating_sub(w/2).min(corrected.width()-w);
+        let t=y.saturating_sub(h/2).min(corrected.height()-h);
+        let after=image::imageops::crop_imm(corrected,l,t,w,h).to_image();
+        let mut before=after.clone();
+        let stride=corrected.width();
+        for row in 0..h{
+            let start=(t+row)*stride+l;
+            let end=start+w;
+            let i=self.changes.partition_point(|&(p,_)|p<start);
+            for &(p,rgb) in &self.changes[i..]{
+                if p>=end{break;}
+                before.put_pixel(p-start,row,Rgb(rgb));
+            }
+        }
+        // Display the full corrected component, with a small margin. For
+        // very small grains retain a visible 16-pixel marker.
+        let (cx,cy)=((spot.left as f64+spot.right as f64+1.)/2.-l as f64,
+            (spot.top as f64+spot.bottom as f64+1.)/2.-t as f64);
+        let (mw,mh)=(((spot.right-spot.left+1) as f64+6.).max(16.),
+            ((spot.bottom-spot.top+1) as f64+6.).max(16.));
+        let (x1,y1)=((cx-mw/2.).max(0.5),(cy-mh/2.).max(0.5));
+        let (x2,y2)=((cx+mw/2.).min(w as f64-0.5),(cy+mh/2.).min(h as f64-0.5));
+        Some(DetailPatch{before,after,mark:(x1,y1,(x2-x1).max(0.),(y2-y1).max(0.))})
+    }
+}
 pub struct Outcome{
     pub image:RgbImage,
     pub pixels:usize,
     pub spots:usize,
-    pub example:Option<(u32,u32)>,
+    pub details:Details,
 }
 fn check_cancel(cancel:&AtomicBool)->Result<(),String>{
     if cancel.load(Ordering::Acquire){Err("Dreifachscan abgebrochen.".into())}else{Ok(())}
@@ -252,7 +306,7 @@ pub fn correct(reference:&Frame,second:&Registered,third:&Registered,dpi:u32,can
     progress:impl Fn(f64))->Result<Outcome,String>{
     check_cancel(cancel)?;
     let mut output=(*reference.image).clone();
-    let mut pixels=0;let mut spots=0;let mut example=None;
+    let mut places=Vec::new();let mut changes=Vec::new();
     let count=reference.regions.len();
     // Dust grains, not larger defects or real image structures. The
     // maximum component width/height is 0.8 mm in the original photo.
@@ -327,7 +381,7 @@ pub fn correct(reference:&Frame,second:&Registered,third:&Registered,dpi:u32,can
                 probe(minx.saturating_sub(2),yy);probe((maxx+2).min(b.w-1),yy);
             }
             if ring_n<8||ring_ok*100<ring_n*75{continue;}
-            let before=pixels;
+            let mut spot:Option<Spot>=None;
             for &i in &component{
                 let (x,y)=(b.x+(i%b.w) as u32,b.y+(i/b.w) as u32);
                 let (u,v)=local(x,y);
@@ -340,17 +394,22 @@ pub fn correct(reference:&Frame,second:&Registered,third:&Registered,dpi:u32,can
                 // agree with the independent third scan.
                 if let Some(p3)=aligned(&third.image,m3,u,v){
                     if distance(replacement.map(|v|v as f32),p3)<=14.{
-                        output.put_pixel(x,y,Rgb(replacement));pixels+=1;
-                        if example.is_none(){example=Some((x,y));}
+                        output.put_pixel(x,y,Rgb(replacement));
+                        changes.push((y*reference.image.width()+x,reference.image.get_pixel(x,y).0));
+                        if let Some(s)=spot.as_mut(){
+                            s.left=s.left.min(x);s.right=s.right.max(x);
+                            s.top=s.top.min(y);s.bottom=s.bottom.max(y);
+                        }else{spot=Some(Spot{left:x,top:y,right:x,bottom:y});}
                     }
                 }
             }
-            if pixels>before{spots+=1;}
+            if let Some(spot)=spot{places.push(spot);}
         }
         progress((index+1) as f64/count as f64);
     }
     check_cancel(cancel)?;
-    Ok(Outcome{image:output,pixels,spots,example})
+    let details=Details::new(places,changes);
+    Ok(Outcome{image:output,pixels:details.changes.len(),spots:details.len(),details})
 }
 
 #[cfg(test)]
@@ -379,13 +438,38 @@ mod tests{
         let third=register(&first,frame(45,76,(150,95)),600,Some(&second),&cancel,|_|{}).unwrap();
         let outcome=correct(&first,&second,&third,600,&cancel,|_|{}).unwrap();
         assert_eq!(outcome.pixels,9);
-        assert!(outcome.example.is_some());
+        assert_eq!(outcome.details.len(),1);
+        let patch=outcome.details.patch(&outcome.image,0).unwrap();
+        assert_ne!(patch.before,patch.after);
+        assert!(outcome.details.patch(&outcome.image,1).is_none());
         for (x,y,p) in outcome.image.enumerate_pixels(){
             if (100..103).contains(&x)&&(105..108).contains(&y){
                 let expected=photo(x-30,y-40).0;
                 assert!(distance(p.0.map(|v|v as f32),expected.map(|v|v as f32))<=1.);
             }else{assert_eq!(p,first.image.get_pixel(x,y));}
         }
+    }
+    #[test]
+    fn all_detail_crops_reconstruct_exact_original_pixels(){
+        let mut img=RgbImage::from_pixel(350,300,Rgb([100,110,120]));
+        let coords=[(15u32,20u32),(95,90),(340,290)];
+        let spots=coords.iter().map(|&(x,y)|Spot{left:x,top:y,right:x,bottom:y}).collect();
+        let changes=coords.iter().enumerate().map(|(i,&(x,y))|(y*350+x,[i as u8+1,2,3])).collect();
+        for &(x,y) in &coords{img.put_pixel(x,y,Rgb([200,201,202]));}
+        let details=Details::new(spots,changes);
+        assert_eq!(details.len(),3);
+        for (i,&(x,y)) in coords.iter().enumerate(){
+            let patch=details.patch(&img,i).unwrap();
+            let l=x.saturating_sub(80).min(190);let t=y.saturating_sub(80).min(140);
+            assert_eq!(patch.before.get_pixel(x-l,y-t).0,[i as u8+1,2,3]);
+            assert_eq!(patch.after.get_pixel(x-l,y-t).0,[200,201,202]);
+            for (p,&(xx,yy)) in coords.iter().enumerate(){
+                if (l..l+160).contains(&xx)&&(t..t+160).contains(&yy){
+                    assert_eq!(patch.before.get_pixel(xx-l,yy-t).0,[p as u8+1,2,3]);
+                }
+            }
+        }
+        assert!(details.patch(&img,3).is_none());
     }
     #[test]
     fn multiple_photos_are_matched_by_content_not_position(){

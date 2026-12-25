@@ -4,7 +4,15 @@
 
 FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Benutzeroberfläche verwendet GTK4. Der Canon CanoScan LiDE 400 ist das erste Zielgerät; es wird kein Canon-spezifischer Treiber eingebaut.
 
-**Entwicklungsstand: v0.1.17**
+**Entwicklungsstand: v0.1.18**
+
+### Experimenteller Dreifachscan zur Staubentfernung
+
+- Der Scanmodus **Einzelscan** bleibt beim Programmstart Standard. Für **Dreifachscan** dieselben Fotos dreimal bei unveränderter Auflösung, auf demselben Scanner und in derselben Scanfläche aufnehmen. Zwischen den Scans jedes Foto um ca. 5–10 mm versetzen (oder drehen). Die Fotos müssen vollständig und ohne Überlappungen erkennbar bleiben.
+- Der erste Scan dient als Referenz. Die Folgescans werden nach ihrem Bildinhalt zugeordnet und subpixelgenau affine ausgerichtet; kleine lokale Farbverschiebungen werden als konstante Kanaloffsets ausgeglichen. Nicht ausreichend sicher zugeordnete, ausgerichtete oder verschobene Fotos führen zu einer Meldung und können durch erneuten Scan korrigiert werden. Bis zum Abschluss ist der Export gesperrt; Abbrechen zwischen Scans lässt den ersten Scan verfügbar.
+- Nur kompakte, von übereinstimmenden Bildinformationen umgebene Ausreißer (bis ca. 0,8 mm) werden ersetzt, wenn beide Folgescans an derselben Stelle übereinstimmen und vom ersten deutlich abweichen. Die übrigen Originalpixel bleiben unverändert. Kein KI-Verfahren; am Foto fest haftender Staub und bleibende Beschädigungen sind damit nicht entfernbar.
+- Die Vorschau lässt sich zwischen Original und korrigiertem Bild umschalten; **Korrekturdetail** zeigt ein Beispiel vergrößert. Der Export verwendet das korrigierte Bild.
+- Zum Einstieg 1200 dpi und Speicherung in 600 dpi wählen. Die drei vollständigen Scans werden während der Berechnung im Speicher gehalten. Die experimentelle Funktion ist auf höchstens 160 Mio. Pixel je Scan und 12 Fotos begrenzt; bei großem Scan kann der Arbeitsspeicherbedarf trotzdem rund 2 GB zusätzlich betragen. Bei knappen Ressourcen Halbe Höhe oder 600 dpi nutzen. Sehr kontrastarme, ähnliche, unvollständig erkannte oder verzerrte Fotos können nicht zuverlässig zugeordnet werden. Die Funktion ist ohne echte Scanner-Testdaten entwickelt und muss an realen Fotos überprüft werden.
 
 ## Funktionen
 
@@ -35,11 +43,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.17-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.18-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.17-Linux-x64.tar.gz
-cd FotoScan-v0.1.17-Linux-x64
+tar -xzf FotoScan-v0.1.18-Linux-x64.tar.gz
+cd FotoScan-v0.1.18-Linux-x64
 ./FotoScan
 ```
 
@@ -59,7 +67,7 @@ Die Nummerierung richtet sich nach den vorhandenen JPG-, JPEG-, PNG-, TIF- und T
 
 ## Hinweise zum ersten Entwicklungsstand
 
-Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Vollständig (bis auf eine kleine Erkennungstoleranz) in einem größeren erkannten Fotorechteck liegende Bildmotive werden bei der automatischen Erkennung verworfen; die Prüfung berücksichtigt die tatsächliche Neigung der Rechtecke. Manuell angelegte Bereiche sind nicht betroffen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Live-Vorschau liest bereits vollständig übertragene Zeilen aus der PNM-Datei und hält nur eine verkleinerte Darstellung im zusätzlichen Speicher. Wenn der Treiber Bilddaten erst am Ende liefert oder kein für die Live-Vorschau unterstütztes Binär-PNM ausgibt, erscheint das Bild wie bisher erst nach Abschluss. Beim Abbrechen bleibt der vorherige Scan erhalten. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für die Kantenerkennung und als Ausgangspunkt für Zuschnitt und Export verwendet. Der Randbeschnitt wird vor der Lanczos3-Interpolation und Verkleinerung in Originalpixel umgerechnet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.17 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
+Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Vollständig (bis auf eine kleine Erkennungstoleranz) in einem größeren erkannten Fotorechteck liegende Bildmotive werden bei der automatischen Erkennung verworfen; die Prüfung berücksichtigt die tatsächliche Neigung der Rechtecke. Manuell angelegte Bereiche sind nicht betroffen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Live-Vorschau liest bereits vollständig übertragene Zeilen aus der PNM-Datei und hält nur eine verkleinerte Darstellung im zusätzlichen Speicher. Wenn der Treiber Bilddaten erst am Ende liefert oder kein für die Live-Vorschau unterstütztes Binär-PNM ausgibt, erscheint das Bild wie bisher erst nach Abschluss. Beim Abbrechen bleibt der vorherige Scan erhalten. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für die Kantenerkennung und als Ausgangspunkt für Zuschnitt und Export verwendet. Der Randbeschnitt wird vor der Lanczos3-Interpolation und Verkleinerung in Originalpixel umgerechnet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.18 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
 
 Die Geräteoptionen können sich je nach Scanner unterscheiden. **Scanner suchen** aktualisiert die Geräteübersicht und verwirft die gespeicherten Eigenschaften der gefundenen Scanner, damit sie bei Auswahl einmalig neu gelesen werden. Beim Programmstart wird nur die Geräteübersicht abgefragt; bereits bekannte Eigenschaften werden aus `scanner-cache.json` im Konfigurationsordner geladen. Beim eigentlichen Scan findet keine zusätzliche Eigenschaftenabfrage statt. Das Auflösungsmaximum bezeichnet die vom SANE-Backend für Farbscans angebotene Auflösung, nicht zwingend die optische Hardware-Auflösung. Sehr hohe Auflösungen benötigen erheblich mehr Arbeitsspeicher, temporären Plattenplatz und Zeit. Wenn sich keine Scanauflösungen abfragen lassen, bleibt Scannen deaktiviert; über Scanner suchen kann die Abfrage wiederholt werden. Die Flächen werden anhand der gemeldeten SANE-Koordinaten und ggf. der Schrittweite berechnet, nicht anhand eines fest hinterlegten A4-Formats. Die vom Sensor definierte obere linke Ecke kann beim Blick auf die Glasfläche gespiegelt erscheinen. Die verbesserte Randerkennung sollte an realen Scanbildern kontrolliert werden.
 

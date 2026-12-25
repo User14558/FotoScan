@@ -247,6 +247,11 @@ impl Geometry {
         Ok(vec!["-l".into(),number(self.left.min),"-t".into(),number(self.top.min),
             "-x".into(),number(width),"-y".into(),number(height)])
     }
+    pub fn estimated_pixels(self,area:ScanArea,dpi:u32)->u64{
+        let (w,h)=self.size(area);
+        let factor=if self.is_pixels(){1.}else{dpi as f64/25.4};
+        ((w*factor).ceil() as u64).saturating_mul((h*factor).ceil() as u64)
+    }
     pub fn description(self,area:ScanArea)->String{
         let (w,h)=self.size(area);
         let unit=match self.right.unit{GeometryUnit::Mm=>"mm",GeometryUnit::Pixels=>"px"};

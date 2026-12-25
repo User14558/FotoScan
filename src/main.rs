@@ -1,5 +1,6 @@
 mod export;
 mod photos;
+mod dust;
 mod scanner;
 mod settings;
 
@@ -21,11 +22,25 @@ enum Message {
     Capabilities(String,Result<scanner::Capabilities,String>),
     Geometry(String,u32,Result<Option<scanner::Geometry>,String>),
     Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
+    DustFirst(dust::Frame,u32,scanner::ScanInfo),
+    DustSecond(dust::Registered),
+    DustFinished(dust::Outcome),
     Regions(Vec<Region>),
     Status(String),
     Progress(f64),
     Done(String),
     Error(String),
+}
+#[derive(Clone)]
+struct DustSeries {
+    reference:dust::Frame,
+    second:Option<dust::Registered>,
+    dpi:u32,
+    info:scanner::ScanInfo,
+}
+struct Comparison {
+    original:cairo::ImageSurface,
+    detail:Option<(cairo::ImageSurface,cairo::ImageSurface,(f64,f64))>,
 }
 #[derive(Default)]
 struct View {
@@ -90,6 +105,11 @@ struct Ui {
     preferred_scan_area:Cell<scanner::ScanArea>,
     changing_scan_area:Cell<bool>,
     scan:gtk::Button,
+    scan_mode:gtk::ComboBoxText,
+    compare:gtk::ToggleButton,
+    compare_detail:gtk::Button,
+    dust_series:RefCell<Option<DustSeries>>,
+    comparison:RefCell<Option<Comparison>>,
     open:gtk::Button,
     cancel_button:gtk::Button,
     detect:gtk::Button,
@@ -247,9 +267,21 @@ impl Ui {
         canvas.set_content_width(480);canvas.set_content_height(360);
         left.append(&canvas);
         let caption=label("Bereich aufziehen zum Hinzufügen · Anklicken zum Auswählen");
-        caption.add_css_class("dim-label");caption.set_wrap(true);left.append(&caption);
+        caption.add_css_class("dim-label");caption.set_wrap(true);caption.set_hexpand(true);
+        let compare=gtk::ToggleButton::with_label("Original anzeigen");
+        compare.set_tooltip_text(Some("Vergleicht die Vorschau mit dem unbereinigten ersten Scan. Gespeichert wird immer das korrigierte Bild."));
+        compare.set_visible(false);
+        let compare_detail=button("Korrekturdetail");
+        compare_detail.set_tooltip_text(Some("Vorher/Nachher-Ausschnitt einer korrigierten Stelle in Originalauflösung"));
+        compare_detail.set_visible(false);
+        let caption_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        caption_row.append(&caption);caption_row.append(&compare);caption_row.append(&compare_detail);
+        left.append(&caption_row);
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
+        let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
+        scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans derselben Fotos bei jeweils veränderten Positionen. Hoher Speicherbedarf; 1200 dpi empfohlen."));
+        row(&sidebar,"Scanmodus",&scan_mode);
         let count=label("Keine Fotos erkannt");count.add_css_class("title-3");sidebar.append(&count);
         let detect=button("Fotos erkennen");detect.set_tooltip_text(Some("Fotos automatisch erkennen"));
         let whole=button("Gesamter Scan");whole.set_tooltip_text(Some("Gesamten Scan als Foto übernehmen"));
@@ -312,7 +344,7 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan_area,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),preferred_scan_area:Cell::new(preferred_scan_area),changing_scan_area:Cell::new(false),scan,open,cancel_button,detect,whole,delete,clear,
+            window,canvas,device,refresh,resolution,scan_area,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),preferred_scan_area:Cell::new(preferred_scan_area),changing_scan_area:Cell::new(false),scan,scan_mode,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),open,cancel_button,detect,whole,delete,clear,
             rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
             changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
@@ -521,24 +553,32 @@ impl Ui {
     }
     fn controls(&self) {
         let busy=self.busy.get();
+        let pending=self.dust_series.borrow().is_some();
+        let editable=!busy&&!pending;
         let (img,n,selected)={
             let view=self.view.borrow();
             (view.image.is_some(),view.regions.len(),view.selected.and_then(|i|view.regions.get(i).cloned()))
         };
-        self.refresh.set_sensitive(!busy);self.device.set_sensitive(!busy);self.resolution.set_sensitive(!busy&&self.scan_dpi().is_some());
-        self.scan_area.set_sensitive(!busy&&self.scan_dpi().is_some()&&self.scan_geometry.get().is_some());
-        self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some()&&self.geometry_ready.get());self.open.set_sensitive(!busy);
-        self.cancel_button.set_sensitive(busy);
-        self.detect.set_sensitive(!busy&&img);self.whole.set_sensitive(!busy&&img);self.clear.set_sensitive(!busy&&n>0);
-        self.delete.set_sensitive(!busy&&selected.is_some());self.rotate_left.set_sensitive(!busy&&selected.is_some());
-        self.rotate_right.set_sensitive(!busy&&selected.is_some());self.angle.set_sensitive(!busy&&selected.is_some());
+        self.refresh.set_sensitive(editable);self.device.set_sensitive(editable);self.resolution.set_sensitive(editable&&self.scan_dpi().is_some());
+        self.scan_area.set_sensitive(editable&&self.scan_dpi().is_some()&&self.scan_geometry.get().is_some());
+        self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some()&&self.geometry_ready.get());self.open.set_sensitive(editable);
+        self.scan_mode.set_sensitive(editable);self.cancel_button.set_sensitive(busy||pending);
+        let step=self.dust_series.borrow().as_ref().map(|series|if series.second.is_some(){"Scan 3/3"}else{"Scan 2/3"});
+        self.scan.set_label(step.unwrap_or(if self.scan_mode.active_id().as_deref()==Some("triple"){"Scan 1/3"}else{"Scannen"}));
+        self.detect.set_sensitive(editable&&img);self.whole.set_sensitive(editable&&img);self.clear.set_sensitive(editable&&n>0);
+        self.delete.set_sensitive(editable&&selected.is_some());self.rotate_left.set_sensitive(editable&&selected.is_some());
+        self.rotate_right.set_sensitive(editable&&selected.is_some());self.angle.set_sensitive(editable&&selected.is_some());
+        self.compare.set_visible(self.comparison.borrow().is_some());
+        self.compare.set_sensitive(editable);
+        self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|c.detail.is_some()));
+        self.compare_detail.set_sensitive(editable);
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
         self.quality.set_sensitive(!busy&&self.format()=="jpg");
         self.refresh_storage_resolution();
         self.refresh_trim_unit();self.trim.set_sensitive(!busy);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
-        self.date.set_sensitive(!busy);self.export_button.set_sensitive(!busy&&n>0);
+        self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
         self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
         self.changing_angle.set(true);
         self.angle.set_value(selected.as_ref().map(|r|r.angle.to_degrees() as f64).unwrap_or(0.));
@@ -566,6 +606,44 @@ impl Ui {
             let _=tx.send(m);
         });
     }
+    fn clear_comparison(&self){
+        self.comparison.borrow_mut().take();self.compare.set_active(false);
+    }
+    fn cancel_operation(&self){
+        if self.busy.get(){
+            self.cancel.store(true,Ordering::Release);self.status.set_text("Abbruch wird ausgeführt …");
+        }else{
+            let pending=self.dust_series.borrow_mut().take().is_some();
+            if pending{self.end("Dreifachscan beendet. Der erste, unkorrigierte Scan bleibt verfügbar.",false);}
+        }
+    }
+    fn wait_for_dust_scan(&self,step:usize){
+        self.end(&format!("Scan {}/3 abgeschlossen. Jedes Foto um etwa 5–10 mm verschieben (alles innerhalb der Scanfläche). Dann Scan {}/3 starten.",step-1,step),true);
+        self.progress.set_fraction((step-1) as f64/3.);
+        self.progress.set_text(Some(&format!("{}/3 Scans",step-1)));
+    }
+    fn show_comparison_detail(&self){
+        let Some((before,after,position))=self.comparison.borrow().as_ref().and_then(|c|c.detail.clone())else{return;};
+        let dialog=gtk::Window::builder().title("Staubentfernung – Korrekturdetail")
+            .transient_for(&self.window).modal(true).resizable(false).build();
+        let root=gtk::Box::new(gtk::Orientation::Horizontal,12);margin(&root,12);
+        for (name,surface) in [("Original",before),("Korrigiert",after)]{
+            let col=gtk::Box::new(gtk::Orientation::Vertical,6);
+            col.append(&label(name));
+            let area=gtk::DrawingArea::new();
+            area.set_content_width(surface.width()*2);area.set_content_height(surface.height()*2);
+            area.set_draw_func(move|_,cr,_,_|{
+                cr.scale(2.,2.);
+                let pattern=cairo::SurfacePattern::create(&surface);
+                pattern.set_filter(cairo::Filter::Nearest);let _=cr.set_source(&pattern);let _=cr.paint();
+                // Mark the same sample pixel in both crops; do not paint over it.
+                cr.set_source_rgb(1.,0.82,0.16);cr.set_line_width(0.5);
+                cr.rectangle(position.0-8.,position.1-8.,16.,16.);let _=cr.stroke();
+            });
+            col.append(&area);root.append(&col);
+        }
+        dialog.set_child(Some(&root));dialog.present();
+    }
     fn scan(self:&Rc<Self>) {
         if self.busy.get(){return;}
         let Some(id)=self.device.active_id().map(|s|s.to_string())else{return;};
@@ -574,11 +652,17 @@ impl Ui {
         if !self.geometry_ready.get(){return;}
         let geometry=self.scan_geometry.get();
         let area=self.selected_scan_area();
+        let series=self.dust_series.borrow().clone();
+        let triple=series.is_some()||self.scan_mode.active_id().as_deref()==Some("triple");
+        if triple && geometry.is_some_and(|g|g.estimated_pixels(area,dpi)>dust::MAX_PIXELS){
+            self.status.set_text("Dreifachscan: Scanfläche zu groß. Bitte Halbe Höhe oder eine niedrigere Scanauflösung wählen (bis 160 Mio. Pixel je Scan).");return;
+        }
+        let step=series.as_ref().map_or(1,|s|if s.second.is_some(){3}else{2});
         self.saved_device.replace(id.clone());self.save_settings();
         self.scanning.set(true);
         self.live_surface.borrow_mut().take();
         if let Ok(mut frame)=self.live_frame.lock(){frame.take();}
-        self.begin("Scan läuft …");
+        self.begin(if triple{match step{1=>"Scan 1/3 läuft …",2=>"Scan 2/3 läuft …",_=>"Scan 3/3 läuft …"}}else{"Scan läuft …"});
         let (tx,cancel,live_frame)=(self.tx.clone(),self.cancel.clone(),self.live_frame.clone());
         std::thread::spawn(move|| {
             let digitized=chrono::Local::now().naive_local();
@@ -590,6 +674,27 @@ impl Ui {
                     let _=tx.send(Message::Status("Fotos werden erkannt …".into()));
                     let regions=photos::detect(&img);
                     if cancel.load(Ordering::Acquire) {Message::Error("Scanverarbeitung abgebrochen.".into())}
+                    else if triple {
+                        let frame=dust::Frame{image:Arc::new(img),regions};
+                        if let Err(e)=dust::validate_frame(&frame){Message::Error(e)}
+                        else if let Some(series)=series {
+                            let _=tx.send(Message::Status("Fotos werden zugeordnet und ausgerichtet …".into()));
+                            match dust::register(&series.reference,frame,dpi,series.second.as_ref(),&cancel,|p|{
+                                let _=tx.send(Message::Progress(0.9+p*if step==3{0.04}else{0.1}));
+                            }){
+                                Err(e)=>Message::Error(e),
+                                Ok(registered)=>if let Some(second)=series.second.as_ref(){
+                                    let _=tx.send(Message::Status("Staubstellen werden verglichen und korrigiert …".into()));
+                                    match dust::correct(&series.reference,second,&registered,dpi,&cancel,|p|{
+                                        let _=tx.send(Message::Progress(0.94+p*0.06));
+                                    }){
+                                        Ok(outcome)=>Message::DustFinished(outcome),
+                                        Err(e)=>Message::Error(e),
+                                    }
+                                }else{Message::DustSecond(registered)},
+                            }
+                        }else{Message::DustFirst(frame,dpi,scanner::ScanInfo{device,digitized})}
+                    }
                     else{Message::Loaded(Arc::new(img),regions,Some(dpi),Some(scanner::ScanInfo{device,digitized}))}
                 }
                 Err(e)=>Message::Error(e),
@@ -598,7 +703,7 @@ impl Ui {
         });
     }
     fn load(self:&Rc<Self>,path:PathBuf) {
-        if self.busy.get(){return;}
+        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
         self.begin("Bild wird geladen …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
         std::thread::spawn(move|| {
@@ -634,7 +739,7 @@ impl Ui {
         });dialog.show();
     }
     fn redetect(self:&Rc<Self>) {
-        if self.busy.get(){return;}
+        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
         let Some(img)=self.view.borrow().image.clone()else{return;};
         self.begin("Fotos werden erkannt …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
@@ -645,7 +750,7 @@ impl Ui {
         });
     }
     fn export(self:&Rc<Self>) {
-        if self.busy.get(){return;}
+        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
         let (img,regions,dpi,scan_info)={
             let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi,v.scan_info.clone())
         };
@@ -728,6 +833,7 @@ impl Ui {
             Message::Loaded(img,regions,dpi,scan_info)=>{
                 match preview_surface(&img) {
                     Ok(surface)=>{
+                        self.clear_comparison();
                         let n=regions.len();let (w,h)=img.dimensions();
                         *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,selected:if n>0{Some(0)}else{None},dpi,scan_info,drag:None};
                         self.end(&format!("{w} × {h} Pixel – {n} Fotos erkannt. Zuschnitt kontrollieren."),true);
@@ -735,6 +841,47 @@ impl Ui {
                     Err(e)=>self.end(&e,false),
                 }
             }
+            Message::DustFirst(frame,dpi,info)=>{
+                match preview_surface(&frame.image){
+                    Err(e)=>self.end(&e,false),
+                    Ok(surface)=>{
+                        self.clear_comparison();
+                        let selected=if frame.regions.is_empty(){None}else{Some(0)};
+                        *self.view.borrow_mut()=View{image:Some(frame.image.clone()),preview:Some(surface),regions:frame.regions.clone(),selected,dpi:Some(dpi),scan_info:Some(info.clone()),drag:None};
+                        self.dust_series.replace(Some(DustSeries{reference:frame,second:None,dpi,info}));
+                        self.wait_for_dust_scan(2);
+                    }
+                }
+            },
+            Message::DustSecond(frame)=>{
+                if let Some(series)=self.dust_series.borrow_mut().as_mut(){series.second=Some(frame);}
+                self.wait_for_dust_scan(3);
+            },
+            Message::DustFinished(outcome)=>{
+                // Keep the first scan until the corrected preview is ready.
+                match preview_surface(&outcome.image){
+                    Err(e)=>self.end(&e,false),
+                    Ok(surface)=>{
+                        let series=self.dust_series.borrow_mut().take();
+                        if let Some(series)=series{
+                            let original=self.view.borrow_mut().preview.take();
+                            let detail=outcome.example.and_then(|(x,y)|{
+                                let (w,h)=(160.min(outcome.image.width()),160.min(outcome.image.height()));
+                                let l=x.saturating_sub(w/2).min(outcome.image.width()-w);
+                                let t=y.saturating_sub(h/2).min(outcome.image.height()-h);
+                                let a=image::imageops::crop_imm(&*series.reference.image,l,t,w,h).to_image();
+                                let b=image::imageops::crop_imm(&outcome.image,l,t,w,h).to_image();
+                                Some((surface_from_rgb(&a).ok()?,surface_from_rgb(&b).ok()?,((x-l) as f64+0.5,(y-t) as f64+0.5)))
+                            });
+                            self.comparison.replace(original.map(|original|Comparison{original,detail}));
+                            self.compare.set_active(false);
+                            let n=series.reference.regions.len();
+                            *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,selected:if n>0{Some(0)}else{None},dpi:Some(series.dpi),scan_info:Some(series.info),drag:None};
+                            self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Vorher/Nachher prüfen.",outcome.spots,outcome.pixels),true);
+                        }else{self.end("Dreifachscan: Referenz fehlt.",false);}
+                    }
+                }
+            },
             Message::Regions(regions)=>{
                 let n=regions.len();
                 {let mut v=self.view.borrow_mut();v.regions=regions;v.selected=if n>0{Some(0)}else{None};}
@@ -747,7 +894,7 @@ impl Ui {
         }
     }
     fn selected_action(&self,action:impl FnOnce(&mut Region)) {
-        if self.busy.get(){return;}
+        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
         {let mut v=self.view.borrow_mut();if let Some(i)=v.selected {if let Some(r)=v.regions.get_mut(i){action(r);}}}
         self.controls();
     }
@@ -780,7 +927,9 @@ impl Ui {
             return;
         }
         let v=self.view.borrow();
-        if let (Some((s,ox,oy)),Some(surface),Some(img))=(v.fit(w,h),v.preview.as_ref(),v.image.as_ref()) {
+        let compare=self.comparison.borrow();
+        let surface=if self.compare.is_active(){compare.as_ref().map(|c|&c.original).or(v.preview.as_ref())}else{v.preview.as_ref()};
+        if let (Some((s,ox,oy)),Some(surface),Some(img))=(v.fit(w,h),surface,v.image.as_ref()) {
             let _=cr.save();cr.translate(ox,oy);cr.scale(s,s);
             let _=cr.save();
             cr.scale(img.width() as f64/surface.width() as f64,img.height() as f64/surface.height() as f64);
@@ -819,7 +968,13 @@ impl Ui {
         click!(browse,|u:&Rc<Ui>|u.open_dialog(true));
         click!(detect,|u:&Rc<Ui>|u.redetect());
         click!(export_button,|u:&Rc<Ui>|u.export());
-        click!(cancel_button,|u:&Rc<Ui>|{u.cancel.store(true,Ordering::Release);u.status.set_text("Abbruch wird ausgeführt …");});
+        click!(cancel_button,|u:&Rc<Ui>|u.cancel_operation());
+        click!(compare_detail,|u:&Rc<Ui>|u.show_comparison_detail());
+        let u=self.clone();self.compare.connect_toggled(move|button|{
+            button.set_label(if button.is_active(){"Korrigiert anzeigen"}else{"Original anzeigen"});
+            u.canvas.queue_draw();
+        });
+        let u=self.clone();self.scan_mode.connect_changed(move|_|u.controls());
         click!(whole,|u:&Rc<Ui>|{
             {let mut v=u.view.borrow_mut();if let Some(img)=v.image.as_ref(){let (w,h)=img.dimensions();
                 v.regions=vec![Region::from_rect(0.,0.,w as f32,h as f32)];v.selected=Some(0);}}
@@ -867,7 +1022,7 @@ impl Ui {
         let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
         let gesture=gtk::GestureDrag::new();gesture.set_button(1);
         let u=self.clone();gesture.connect_drag_begin(move|_,x,y|{
-            if !u.busy.get(){let mut v=u.view.borrow_mut();
+            if !u.busy.get()&&u.dust_series.borrow().is_none(){let mut v=u.view.borrow_mut();
                 if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.drag=Some((x,y,x,y));}}
         });
         let u=self.clone();gesture.connect_drag_update(move|g,dx,dy|{
@@ -894,7 +1049,7 @@ impl Ui {
         // GestureDrag may not recognise a stationary click; use a separate click controller.
         let click=gtk::GestureClick::new();click.set_button(1);
         let u=self.clone();click.connect_released(move|_,_,x,y|{
-            if u.busy.get(){return;}
+            if u.busy.get()||u.dust_series.borrow().is_some(){return;}
             {let mut v=u.view.borrow_mut();if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.selected=u.region_at(&v,x,y);}}
             u.controls();
         });
@@ -1094,6 +1249,26 @@ mod ui_tests {
         assert!(!ui.scanning.get());
         assert!(ui.live_surface.borrow().is_none());
         assert!(ui.view.borrow().image.is_some());
+        // Simulate the three-scan state without hardware. The first
+        // image survives cancellation and a completed correction is
+        // exportable even when its original preview is visible.
+        assert_eq!(ui.scan_mode.active_id().as_deref(),Some("single"));
+        ui.scan_mode.set_active_id(Some("triple"));ui.controls();
+        assert_eq!(ui.scan.label().as_deref(),Some("Scan 1/3"));
+        let first=dust::Frame{image:Arc::new(RgbImage::from_pixel(32,32,image::Rgb([80,90,100]))),regions:vec![Region::from_rect(2.,2.,30.,30.)]};
+        let info=scanner::ScanInfo{device:ui.selected_device().unwrap(),digitized:chrono::Local::now().naive_local()};
+        ui.receive(Message::DustFirst(first.clone(),600,info.clone()));
+        assert_eq!(ui.scan.label().as_deref(),Some("Scan 2/3"));
+        assert!(!ui.export_button.is_sensitive());assert!(!ui.scan_mode.is_sensitive());assert!(ui.cancel_button.is_sensitive());
+        ui.cancel_operation();
+        assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
+        ui.receive(Message::DustFirst(first.clone(),600,info));
+        let mut corrected=(*first.image).clone();corrected.put_pixel(16,16,image::Rgb([11,22,33]));
+        ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:1,spots:1,example:Some((16,16))}));
+        assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
+        assert!(ui.compare.is_visible());assert!(ui.compare_detail.is_visible());
+        ui.compare.set_active(true);
+        assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
         ui.window.close();
     }
 }

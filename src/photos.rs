@@ -481,12 +481,12 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
 const PHASES:usize=2048;
 // The kernel expands with the actual reduction factor, including
 // noninteger ratios. Do not silently clamp high-DPI exports.
-struct Lanczos {
+pub(crate) struct Lanczos {
     radius:i32,
     weights:Vec<Vec<f32>>,
 }
 impl Lanczos {
-    fn new(reduction:f32)->Self {
+    pub(crate) fn new(reduction:f32)->Self {
         let scale=reduction.max(1.);
         let radius=(3.*scale).ceil() as i32;
         let sinc=|x:f32| {if x.abs()<1e-6 {1.} else {let a=x*std::f32::consts::PI; a.sin()/a}};
@@ -510,7 +510,7 @@ impl Lanczos {
         let (base,phase)=if phase==PHASES {(floor as i32+1,0)}else{(floor as i32,phase)};
         (base-self.radius+1,&self.weights[phase])
     }
-    fn sample(&self,img:&RgbImage,x:f32,y:f32)->[u8;3] {
+    pub(crate) fn sample(&self,img:&RgbImage,x:f32,y:f32)->[u8;3] {
         let (w,h)=img.dimensions();
         if x<0. || y<0. || x>w as f32 || y>h as f32 {return [255;3];}
         let (xs,wx)=self.axis(x-0.5);

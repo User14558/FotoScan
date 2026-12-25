@@ -28,15 +28,40 @@ pub struct ScanInfo {
     pub digitized: chrono::NaiveDateTime,
 }
 
+// Backends may write discovery diagnostics or HTML to stdout. Frame the
+// actual scanimage -f records so even a prefix on the same line cannot
+// become part of a device identifier.
+const DEVICE_BEGIN:&str="FOTOSCAN_DEVICE_BEGIN\t";
+const DEVICE_END:&str="\tFOTOSCAN_DEVICE_END";
+const DEVICE_FORMAT:&str="FOTOSCAN_DEVICE_BEGIN\t%d\t%v\t%m\tFOTOSCAN_DEVICE_END%n";
+
 fn parse_devices(text:&str) -> Vec<Device> {
-    text.lines().filter_map(|line| {
-        let mut parts=line.splitn(3,'\t');
-        let id=parts.next()?;
-        let make=parts.next()?;
-        let model=parts.next()?;
-        if id.trim().is_empty() {return None;}
-        Some(Device {id:id.into(),make:make.trim().into(),model:model.trim().into()})
-    }).collect()
+    let mut devices=Vec::<Device>::new();
+    for chunk in text.split(DEVICE_BEGIN).skip(1) {
+        let Some((record,_))=chunk.split_once(DEVICE_END) else{continue;};
+        let mut parts=record.split('\t');
+        let (Some(id),Some(make),Some(model))=(parts.next(),parts.next(),parts.next()) else{continue;};
+        if parts.next().is_some() || id.trim().is_empty() ||
+            id.chars().any(|c|c.is_control()||matches!(c,'<'|'>'|'\u{fffd}')) ||
+            make.chars().any(char::is_control) || model.chars().any(char::is_control) {
+            continue;
+        }
+        // Preserve the exact backend identifier (including spaces/URLs).
+        if !devices.iter().any(|d|d.id==id) {
+            devices.push(Device{id:id.into(),make:make.trim().into(),model:model.trim().into()});
+        }
+    }
+    devices
+}
+
+/// Migrate a device ID saved by the old unframed discovery parser only
+/// if the suffix after the accidental HTML exactly matches a listed ID.
+pub fn preferred_device<'a>(devices:&'a [Device],saved:&str)->Option<&'a Device>{
+    devices.iter().find(|d|d.id==saved).or_else(||{
+        if !saved.contains('<'){return None;}
+        let (_,id)=saved.rsplit_once('>')?;
+        devices.iter().find(|d|d.id==id)
+    }).or_else(||devices.first())
 }
 
 fn wait(
@@ -76,7 +101,7 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     let mut out = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut err = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut child = Command::new("scanimage")
-        .args(["-f", "%d\t%v\t%m%n"])
+        .args(["-f", DEVICE_FORMAT])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out.try_clone().map_err(|e| e.to_string())?))
@@ -87,7 +112,14 @@ pub fn devices(cancel: &AtomicBool) -> Result<Vec<Device>, String> {
     if !status.success() {
         return Err(format!("Scanner-Suche fehlgeschlagen: {}", read_text(&mut err)));
     }
-    Ok(parse_devices(&read_text(&mut out)))
+    // Discovery output can contain an entire unrelated HTML document.
+    // Read up to a generous explicit limit; avoid silently losing trailing records.
+    const LIMIT:usize=8*1024*1024;
+    out.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+    let mut bytes=Vec::new();
+    out.take((LIMIT+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    if bytes.len()>LIMIT {return Err("Scanner-Suche lieferte ungewöhnlich viele Daten.".into());}
+    Ok(parse_devices(&String::from_utf8_lossy(&bytes)))
 }
 
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
@@ -139,9 +171,16 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn record(id:&str,make:&str,model:&str)->String{
+        format!("{DEVICE_BEGIN}{id}\t{make}\t{model}{DEVICE_END}\n")
+    }
     #[test]
     fn separates_sane_vendor_and_model() {
-        let devices=parse_devices("pixma:04A91912\tCanon\tCanoScan LiDE 400\nother:0\tExample Brand\tModel with spaces\nunknown:1\t\t\ninvalid\n");
+        let input=format!("{}{}{}invalid\n",
+            record("pixma:04A91912","Canon","CanoScan LiDE 400"),
+            record("other:0","Example Brand","Model with spaces"),
+            record("unknown:1","",""));
+        let devices=parse_devices(&input);
         assert_eq!(devices.len(),3);
         assert_eq!(devices[0].id,"pixma:04A91912");
         assert_eq!(devices[0].make,"Canon");
@@ -149,5 +188,29 @@ mod tests {
         assert_eq!(devices[1].make,"Example Brand");
         assert_eq!(devices[1].model,"Model with spaces");
         assert!(devices[2].name().is_empty());
+    }
+    #[test]
+    fn excludes_html_and_diagnostics_without_losing_usb_or_network_devices() {
+        let html="<HTML>\n<body><noscript>Aktivieren Sie die JavaScript-Einstellung des Browsers.</noscript></body></HTML>";
+        let usb=record("pixma:04A91912_TEST001","CANON","CanoScan LiDE 400");
+        let network=record("escl:https://192.0.2.10:443","Epson","XP-7100 Series");
+        let input=format!("warning\twith\ttabs\n{html}{usb}unexpected text{network}{usb}trailing diagnostic\n");
+        let devices=parse_devices(&input);
+        assert_eq!(devices.len(),2);
+        assert_eq!(devices[0].id,"pixma:04A91912_TEST001");
+        assert_eq!(devices[0].name(),"CANON CanoScan LiDE 400");
+        assert_eq!(devices[1].id,"escl:https://192.0.2.10:443");
+        assert_eq!(devices[1].name(),"Epson XP-7100 Series");
+        assert_eq!(preferred_device(&devices,"escl:https://192.0.2.10:443").unwrap().id,devices[1].id);
+        let reversed=vec![devices[1].clone(),devices[0].clone()];
+        assert_eq!(preferred_device(&reversed,&format!("{html}pixma:04A91912_TEST001")).unwrap().id,devices[0].id);
+    }
+    #[test]
+    fn ignores_incomplete_or_corrupt_records_but_preserves_full_backend_names() {
+        let valid=record("airscan:e0:Epson XP-7100 Series","Epson","XP-7100 Series");
+        let input=format!("{DEVICE_BEGIN}broken\n{}{}{}",record("<HTML>pixma:wrong","Canon","Model"),record("","Unknown","Empty"),valid);
+        let devices=parse_devices(&input);
+        assert_eq!(devices.len(),1);
+        assert_eq!(devices[0].id,"airscan:e0:Epson XP-7100 Series");
     }
 }

@@ -484,7 +484,11 @@ impl Ui {
             Message::Devices(devices)=>{
                 self.device.remove_all();
                 for d in &devices {self.device.append(Some(&d.id),&format!("{}  ({})",d.name(),d.id));}
-                if !devices.is_empty()&&!self.device.set_active_id(Some(&self.saved_device.borrow())){self.device.set_active(Some(0));}
+                let selected=scanner::preferred_device(&devices,&self.saved_device.borrow()).map(|d|d.id.clone());
+                if let Some(id)=selected{
+                    self.device.set_active_id(Some(&id));
+                    self.saved_device.replace(id);
+                }
                 self.devices.replace(devices.clone());
                 self.end(&if devices.is_empty(){"Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.".into()}
                     else{format!("{} Scanner gefunden.",devices.len())},!devices.is_empty());

@@ -1,0 +1,17 @@
+[package]
+name = "fotoscan"
+version = "0.1.0"
+edition = "2021"
+description = "Papierfotos unter Linux scannen und digitalisieren"
+
+[dependencies]
+gtk4 = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "pnm"] }
+mozjpeg = "=0.10.13"
+tempfile = "3"
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+kamadak-exif = "0.6"

@@ -1,0 +1,498 @@
+mod export;
+mod photos;
+mod scanner;
+mod settings;
+
+use gtk4 as gtk;
+use gtk::{cairo, glib, prelude::*};
+use image::RgbImage;
+use photos::Region;
+use settings::Settings;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}},
+    time::Duration,
+};
+
+enum Message {
+    Devices(Vec<scanner::Device>),
+    Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>),
+    Regions(Vec<Region>),
+    Status(String),
+    Progress(f64),
+    Done(String),
+    Error(String),
+}
+#[derive(Default)]
+struct View {
+    image: Option<Arc<RgbImage>>,
+    preview: Option<cairo::ImageSurface>,
+    regions: Vec<Region>,
+    selected: Option<usize>,
+    dpi: Option<u32>,
+    drag: Option<(f32,f32,f32,f32)>,
+}
+impl View {
+    fn fit(&self, width:i32, height:i32)->Option<(f64,f64,f64)> {
+        let img=self.image.as_ref()?;
+        let scale=((width.max(1) as f64-16.).max(1.)/img.width() as f64)
+            .min((height.max(1) as f64-16.).max(1.)/img.height() as f64);
+        Some((scale,(width as f64-scale*img.width() as f64)/2.,
+            (height as f64-scale*img.height() as f64)/2.))
+    }
+    fn to_image(&self,width:i32,height:i32,x:f64,y:f64,clamp:bool)->Option<(f32,f32)> {
+        let (s,ox,oy)=self.fit(width,height)?;
+        let img=self.image.as_ref()?;
+        let (x,y)=(((x-ox)/s) as f32,((y-oy)/s) as f32);
+        let (w,h)=(img.width() as f32,img.height() as f32);
+        if !clamp && (x<0.||y<0.||x>w||y>h) {return None;}
+        Some((x.clamp(0.,w),y.clamp(0.,h)))
+    }
+}
+fn preview_surface(img:&RgbImage)->Result<cairo::ImageSurface,String> {
+    let factor=(1800.0/img.width().max(img.height()) as f64).min(1.0);
+    let (w,h)=((img.width() as f64*factor).round().max(1.) as u32,
+        (img.height() as f64*factor).round().max(1.) as u32);
+    let small=image::imageops::resize(img,w,h,image::imageops::FilterType::Triangle);
+    let mut surface=cairo::ImageSurface::create(cairo::Format::Rgb24,w as i32,h as i32).map_err(|e|e.to_string())?;
+    let stride=surface.stride() as usize;
+    {
+        let mut data=surface.data().map_err(|e|e.to_string())?;
+        for (x,y,p) in small.enumerate_pixels() {
+            let i=y as usize*stride+x as usize*4;
+            let v=((p[0] as u32)<<16)|((p[1] as u32)<<8)|p[2] as u32;
+            data[i..i+4].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    surface.mark_dirty();
+    Ok(surface)
+}
+
+struct Ui {
+    window:gtk::ApplicationWindow,
+    canvas:gtk::DrawingArea,
+    device:gtk::ComboBoxText,
+    refresh:gtk::Button,
+    resolution:gtk::ComboBoxText,
+    scan:gtk::Button,
+    open:gtk::Button,
+    cancel_button:gtk::Button,
+    detect:gtk::Button,
+    whole:gtk::Button,
+    delete:gtk::Button,
+    clear:gtk::Button,
+    rotate_left:gtk::Button,
+    rotate_right:gtk::Button,
+    angle:gtk::SpinButton,
+    count:gtk::Label,
+    folder:gtk::Entry,
+    browse:gtk::Button,
+    format:gtk::ComboBoxText,
+    quality:gtk::ComboBoxText,
+    prefix:gtk::Entry,
+    date:gtk::Entry,
+    export_button:gtk::Button,
+    status:gtk::Label,
+    progress:gtk::ProgressBar,
+    view:Rc<RefCell<View>>,
+    busy:Cell<bool>,
+    changing_angle:Cell<bool>,
+    cancel:Arc<AtomicBool>,
+    tx:mpsc::Sender<Message>,
+    saved_device:RefCell<String>,
+}
+fn button(text:&str)->gtk::Button {gtk::Button::with_label(text)}
+fn label(text:&str)->gtk::Label {
+    let l=gtk::Label::new(Some(text));l.set_xalign(0.0);l
+}
+fn margin(w:&impl IsA<gtk::Widget>,n:i32) {
+    w.set_margin_top(n);w.set_margin_bottom(n);w.set_margin_start(n);w.set_margin_end(n);
+}
+fn combo(items:&[(&str,&str)],active:&str)->gtk::ComboBoxText {
+    let c=gtk::ComboBoxText::new();
+    for (id,name) in items {c.append(Some(id),name);}
+    if !c.set_active_id(Some(active)){c.set_active(Some(0));}
+    c
+}
+fn row(parent:&gtk::Box, name:&str, widget:&impl IsA<gtk::Widget>) {
+    parent.append(&label(name));parent.append(widget);
+}
+impl Ui {
+    fn new(app:&gtk::Application)->(Rc<Self>,mpsc::Receiver<Message>) {
+        let cfg=Settings::load();
+        let window=gtk::ApplicationWindow::builder().application(app)
+            .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
+            .default_width(1120).default_height(790).build();
+        let root=gtk::Box::new(gtk::Orientation::Vertical,8);margin(&root,12);
+        window.set_child(Some(&root));
+        let top=gtk::Box::new(gtk::Orientation::Horizontal,8);
+        let device=gtk::ComboBoxText::new();device.set_hexpand(true);
+        let refresh=button("Scanner suchen");
+        let resolution=combo(&[("150","150 dpi"),("300","300 dpi"),("600","600 dpi"),("1200","1200 dpi")],&cfg.dpi.to_string());
+        let scan=button("Scannen");scan.add_css_class("suggested-action");
+        let open=button("Bild öffnen");
+        let cancel_button=button("Abbrechen");
+        top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&resolution);
+        top.append(&scan);top.append(&open);top.append(&cancel_button);root.append(&top);
+
+        let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_vexpand(true);paned.set_wide_handle(true);
+        let left=gtk::Box::new(gtk::Orientation::Vertical,6);
+        let canvas=gtk::DrawingArea::new();canvas.set_hexpand(true);canvas.set_vexpand(true);
+        canvas.set_content_width(480);canvas.set_content_height(360);
+        left.append(&canvas);
+        let caption=label("Bereich aufziehen zum Hinzufügen · Anklicken zum Auswählen");
+        caption.add_css_class("dim-label");caption.set_wrap(true);left.append(&caption);
+        paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
+        let sidebar=gtk::Box::new(gtk::Orientation::Vertical,8);margin(&sidebar,8);
+        let count=label("Keine Fotos erkannt");count.add_css_class("title-3");sidebar.append(&count);
+        let detect=button("Fotos automatisch erkennen");sidebar.append(&detect);
+        let whole=button("Gesamten Scan als Foto");sidebar.append(&whole);
+        let controls=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        let delete=button("Auswahl löschen");let clear=button("Alle löschen");
+        controls.append(&delete);controls.append(&clear);sidebar.append(&controls);
+        let angle=gtk::SpinButton::with_range(-90.,90.,0.25);angle.set_digits(2);
+        row(&sidebar,"Neigung des ausgewählten Bereichs (°)",&angle);
+        let turns=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        let rotate_left=button("↶ 90°");let rotate_right=button("↷ 90°");
+        rotate_left.set_hexpand(true);rotate_right.set_hexpand(true);
+        turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
+        sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let heading=label("Ausgabe");heading.add_css_class("title-3");sidebar.append(&heading);
+        let folder_box=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        let folder=gtk::Entry::new();folder.set_text(&cfg.directory);folder.set_hexpand(true);
+        let browse=button("…");browse.set_tooltip_text(Some("Zielordner auswählen"));
+        folder_box.append(&folder);folder_box.append(&browse);row(&sidebar,"Zielordner",&folder_box);
+        let format=combo(&[("jpg","JPEG (MozJPEG)"),("png","PNG"),("tif","TIFF")],&cfg.format);
+        row(&sidebar,"Dateiformat",&format);
+        let qualities=gtk::ComboBoxText::new();
+        for q in (50..=100).step_by(5) {qualities.append(Some(&q.to_string()),&format!("{q} %"));}
+        if !qualities.set_active_id(Some(&cfg.quality.to_string())) {qualities.set_active_id(Some("95"));}
+        row(&sidebar,"JPEG-Qualität",&qualities);
+        let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);row(&sidebar,"Dateiname / Präfix",&prefix);
+        let date=gtk::Entry::new();date.set_placeholder_text(Some("JJJJ-MM-TT HH:MM:SS"));
+        date.set_tooltip_text(Some("Optional; wird als EXIF-Aufnahmedatum in alle JPEGs dieses Exports geschrieben."));
+        row(&sidebar,"Aufnahmedatum (JPEG, optional)",&date);
+        let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");sidebar.append(&export_button);
+        let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_width(320).child(&sidebar).build();
+        paned.set_end_child(Some(&scroll));paned.set_resize_end_child(false);paned.set_shrink_end_child(false);
+        paned.set_position(750);root.append(&paned);
+        let status=label("Bereit");status.set_wrap(true);status.set_selectable(true);
+        let progress=gtk::ProgressBar::new();progress.set_show_text(true);
+        root.append(&progress);root.append(&status);
+        let (tx,rx)=mpsc::channel();
+        let ui=Rc::new(Self {
+            window,canvas,device,refresh,resolution,scan,open,cancel_button,detect,whole,delete,clear,
+            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,prefix,date,export_button,
+            status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
+            changing_angle:Cell::new(false),cancel:Arc::new(AtomicBool::new(false)),tx,
+            saved_device:RefCell::new(cfg.device),
+        });
+        (ui,rx)
+    }
+    fn dpi(&self)->u32 {
+        self.resolution.active_id().and_then(|s|s.parse().ok()).unwrap_or(600)
+    }
+    fn format(&self)->String {
+        self.format.active_id().map(|s|s.to_string()).unwrap_or_else(||"jpg".into())
+    }
+    fn quality(&self)->u8 {
+        self.quality.active_id().and_then(|s|s.parse().ok()).unwrap_or(95)
+    }
+    fn settings(&self)->Settings {
+        Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
+            dpi:self.dpi(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
+            prefix:self.prefix.text().to_string()}
+    }
+    fn save_settings(&self) {
+        if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
+    }
+    fn controls(&self) {
+        let busy=self.busy.get();
+        let (img,n,selected)={
+            let view=self.view.borrow();
+            (view.image.is_some(),view.regions.len(),view.selected.and_then(|i|view.regions.get(i).cloned()))
+        };
+        self.refresh.set_sensitive(!busy);self.device.set_sensitive(!busy);self.resolution.set_sensitive(!busy);
+        self.scan.set_sensitive(!busy&&self.device.active_id().is_some());self.open.set_sensitive(!busy);
+        self.cancel_button.set_sensitive(busy);
+        self.detect.set_sensitive(!busy&&img);self.whole.set_sensitive(!busy&&img);self.clear.set_sensitive(!busy&&n>0);
+        self.delete.set_sensitive(!busy&&selected.is_some());self.rotate_left.set_sensitive(!busy&&selected.is_some());
+        self.rotate_right.set_sensitive(!busy&&selected.is_some());self.angle.set_sensitive(!busy&&selected.is_some());
+        self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
+        self.prefix.set_sensitive(!busy);self.quality.set_sensitive(!busy&&self.format()=="jpg");
+        self.date.set_sensitive(!busy&&self.format()=="jpg");self.export_button.set_sensitive(!busy&&n>0);
+        self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
+        self.changing_angle.set(true);
+        self.angle.set_value(selected.as_ref().map(|r|r.angle.to_degrees() as f64).unwrap_or(0.));
+        self.changing_angle.set(false);
+        self.canvas.queue_draw();
+    }
+    fn begin(&self,text:&str) {
+        self.cancel.store(false,Ordering::Release);self.busy.set(true);
+        self.status.set_text(text);self.progress.set_fraction(0.0);self.progress.set_text(Some(text));self.controls();
+    }
+    fn end(&self,text:&str,success:bool) {
+        self.busy.set(false);self.progress.set_fraction(if success{1.}else{0.});
+        self.progress.set_text(Some(if success{"Fertig"}else{"Nicht abgeschlossen"}));
+        self.status.set_text(text);self.controls();
+    }
+    fn refresh(self:&Rc<Self>) {
+        if self.busy.get(){return;}
+        self.begin("Scanner werden gesucht …");
+        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
+        std::thread::spawn(move|| {
+            let m=match scanner::devices(&cancel){Ok(d)=>Message::Devices(d),Err(e)=>Message::Error(e)};
+            let _=tx.send(m);
+        });
+    }
+    fn scan(self:&Rc<Self>) {
+        if self.busy.get(){return;}
+        let Some(id)=self.device.active_id().map(|s|s.to_string())else{return;};
+        let dpi=self.dpi();
+        self.saved_device.replace(id.clone());self.save_settings();
+        self.begin("Scan läuft …");
+        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
+        std::thread::spawn(move|| {
+            let m=match scanner::scan(&id,dpi,&cancel,|p| {let _=tx.send(Message::Progress(p*0.9));}) {
+                Ok(img)=>{
+                    let _=tx.send(Message::Status("Fotos werden erkannt …".into()));
+                    let regions=photos::detect(&img);
+                    if cancel.load(Ordering::Acquire) {Message::Error("Scanverarbeitung abgebrochen.".into())}
+                    else{Message::Loaded(Arc::new(img),regions,Some(dpi))}
+                }
+                Err(e)=>Message::Error(e),
+            };
+            let _=tx.send(m);
+        });
+    }
+    fn load(self:&Rc<Self>,path:PathBuf) {
+        if self.busy.get(){return;}
+        self.begin("Bild wird geladen …");
+        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
+        std::thread::spawn(move|| {
+            let m=match image::open(&path) {
+                Ok(img)=>{
+                    let img=img.into_rgb8();let regions=photos::detect(&img);
+                    if cancel.load(Ordering::Acquire){Message::Error("Bildladen abgebrochen.".into())}
+                    else{Message::Loaded(Arc::new(img),regions,None)}
+                }
+                Err(e)=>Message::Error(format!("Bild konnte nicht geöffnet werden: {e}")),
+            };
+            let _=tx.send(m);
+        });
+    }
+    fn open_dialog(self:&Rc<Self>,folder:bool) {
+        if self.busy.get(){return;}
+        let dialog=gtk::FileChooserNative::new(
+            Some(if folder{"Zielordner auswählen"}else{"Scanbild öffnen"}),
+            Some(&self.window),if folder{gtk::FileChooserAction::SelectFolder}else{gtk::FileChooserAction::Open},
+            Some("Auswählen"),Some("Abbrechen"));
+        if folder && !self.folder.text().is_empty() {
+            let _=dialog.set_current_folder(Some(&gtk::gio::File::for_path(self.folder.text().as_str())));
+        }
+        let ui=Rc::clone(self);
+        dialog.connect_response(move |d,r|{
+            if r==gtk::ResponseType::Accept {
+                if let Some(p)=d.file().and_then(|f|f.path()) {
+                    if folder {ui.folder.set_text(&p.to_string_lossy());ui.save_settings();}
+                    else{ui.load(p);}
+                }
+            }
+            d.destroy();
+        });dialog.show();
+    }
+    fn redetect(self:&Rc<Self>) {
+        if self.busy.get(){return;}
+        let Some(img)=self.view.borrow().image.clone()else{return;};
+        self.begin("Fotos werden erkannt …");
+        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
+        std::thread::spawn(move|| {
+            let regs=photos::detect(&img);
+            let m=if cancel.load(Ordering::Acquire){Message::Error("Erkennung abgebrochen.".into())}else{Message::Regions(regs)};
+            let _=tx.send(m);
+        });
+    }
+    fn export(self:&Rc<Self>) {
+        if self.busy.get(){return;}
+        let (img,regions,dpi)={
+            let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi)
+        };
+        let Some(img)=img else{return;};
+        let date_text=self.date.text().trim().to_string();
+        let format=self.format();
+        let date=if date_text.is_empty() || format!="jpg" {None}else{
+            match chrono::NaiveDateTime::parse_from_str(&date_text,"%Y-%m-%d %H:%M:%S") {
+                Ok(d) if (1..=9999).contains(&chrono::Datelike::year(&d))=>Some(d),
+                _=>{self.status.set_text("Datum bitte als JJJJ-MM-TT HH:MM:SS eingeben oder leer lassen.");return;}
+            }
+        };
+        let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
+            format,quality:self.quality(),date,dpi};
+        if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
+        self.save_settings();self.begin("Fotos werden gespeichert …");
+        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();
+        std::thread::spawn(move|| {
+            let res=export::export(&img,&regions,&options,&cancel,|i,p| {
+                let _=tx.send(Message::Progress(i as f64/total as f64));
+                let _=tx.send(Message::Status(format!("Gespeichert: {}",p.display())));
+            });
+            let m=match res {Ok(n)=>Message::Done(format!("{n} Fotos gespeichert: {}",options.folder.display())),Err(e)=>Message::Error(e)};
+            let _=tx.send(m);
+        });
+    }
+    fn receive(&self,m:Message) {
+        match m {
+            Message::Devices(devices)=>{
+                self.device.remove_all();
+                for d in &devices {self.device.append(Some(&d.id),&format!("{}  ({})",d.name,d.id));}
+                if !devices.is_empty()&&!self.device.set_active_id(Some(&self.saved_device.borrow())){self.device.set_active(Some(0));}
+                self.end(&if devices.is_empty(){"Kein SANE-Scanner gefunden. USB-Anschluss und SANE prüfen.".into()}
+                    else{format!("{} Scanner gefunden.",devices.len())},!devices.is_empty());
+            },
+            Message::Loaded(img,regions,dpi)=>{
+                match preview_surface(&img) {
+                    Ok(surface)=>{
+                        let n=regions.len();let (w,h)=img.dimensions();
+                        *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,selected:if n>0{Some(0)}else{None},dpi,drag:None};
+                        self.end(&format!("{w} × {h} Pixel – {n} Fotos erkannt. Zuschnitt kontrollieren."),true);
+                    }
+                    Err(e)=>self.end(&e,false),
+                }
+            }
+            Message::Regions(regions)=>{
+                let n=regions.len();
+                {let mut v=self.view.borrow_mut();v.regions=regions;v.selected=if n>0{Some(0)}else{None};}
+                self.end(&format!("{n} Fotos erkannt. Zuschnitt kontrollieren."),true);
+            }
+            Message::Status(s)=>self.status.set_text(&s),
+            Message::Progress(p)=>{self.progress.set_fraction(p.clamp(0.,1.));self.progress.set_text(Some(&format!("{:.0} %",p*100.)));},
+            Message::Done(s)=>self.end(&s,true),
+            Message::Error(s)=>self.end(&s,false),
+        }
+    }
+    fn selected_action(&self,action:impl FnOnce(&mut Region)) {
+        if self.busy.get(){return;}
+        {let mut v=self.view.borrow_mut();if let Some(i)=v.selected {if let Some(r)=v.regions.get_mut(i){action(r);}}}
+        self.controls();
+    }
+    fn draw(&self,cr:&cairo::Context,w:i32,h:i32) {
+        let v=self.view.borrow();
+        cr.set_source_rgb(0.15,0.17,0.19);let _=cr.paint();
+        if let (Some((s,ox,oy)),Some(surface),Some(img))=(v.fit(w,h),v.preview.as_ref(),v.image.as_ref()) {
+            let _=cr.save();cr.translate(ox,oy);cr.scale(s,s);
+            let _=cr.save();
+            cr.scale(img.width() as f64/surface.width() as f64,img.height() as f64/surface.height() as f64);
+            let _=cr.set_source_surface(surface,0.,0.);let _=cr.paint();let _=cr.restore();
+            for (i,r) in v.regions.iter().enumerate() {
+                let corners=r.corners();let selected=v.selected==Some(i);
+                let (red,green,blue)=if selected{(1.,0.82,0.16)}else{(0.17,0.85,0.42)};
+                cr.set_line_width(if selected{3./s}else{2./s});
+                cr.set_source_rgba(red,green,blue,0.10);
+                cr.move_to(corners[0].0 as f64,corners[0].1 as f64);
+                for &(x,y) in &corners[1..]{cr.line_to(x as f64,y as f64);}
+                cr.close_path();let _=cr.fill_preserve();cr.set_source_rgb(red,green,blue);let _=cr.stroke();
+                let (x,y)=corners[0];cr.rectangle(x as f64,y as f64,55./s,23./s);
+                cr.set_source_rgb(red,green,blue);let _=cr.fill();
+                cr.set_source_rgb(0.08,0.10,0.09);cr.set_font_size(13./s);
+                cr.move_to(x as f64+5./s,y as f64+16./s);
+                let _=cr.show_text(&if r.turns==0{format!("{}",i+1)}else{format!("{}  {}°",i+1,r.turns as u16*90)});
+            }
+            if let Some((x1,y1,x2,y2))=v.drag {
+                cr.set_source_rgb(1.,0.82,0.16);cr.set_line_width(2./s);
+                cr.rectangle(x1.min(x2) as f64,y1.min(y2) as f64,(x1-x2).abs() as f64,(y1-y2).abs() as f64);let _=cr.stroke();
+            }
+            let _=cr.restore();
+        }else{
+            cr.set_source_rgb(0.83,0.84,0.85);cr.set_font_size(17.);
+            let msg="Scanner auswählen und scannen oder ein Scanbild öffnen";
+            if let Ok(e)=cr.text_extents(msg){cr.move_to(((w as f64-e.width())/2.).max(8.),h as f64/2.);let _=cr.show_text(msg);}
+        }
+    }
+    fn connect(self:&Rc<Self>,rx:mpsc::Receiver<Message>) {
+        macro_rules! click{($field:ident,$action:expr)=>{{let u=Rc::clone(self);self.$field.connect_clicked(move |_|($action)(&u));}}}
+        click!(refresh,|u:&Rc<Ui>|u.refresh());
+        click!(scan,|u:&Rc<Ui>|u.scan());
+        click!(open,|u:&Rc<Ui>|u.open_dialog(false));
+        click!(browse,|u:&Rc<Ui>|u.open_dialog(true));
+        click!(detect,|u:&Rc<Ui>|u.redetect());
+        click!(export_button,|u:&Rc<Ui>|u.export());
+        click!(cancel_button,|u:&Rc<Ui>|{u.cancel.store(true,Ordering::Release);u.status.set_text("Abbruch wird ausgeführt …");});
+        click!(whole,|u:&Rc<Ui>|{
+            {let mut v=u.view.borrow_mut();if let Some(img)=v.image.as_ref(){let (w,h)=img.dimensions();
+                v.regions=vec![Region::from_rect(0.,0.,w as f32,h as f32)];v.selected=Some(0);}}
+            u.controls();
+        });
+        click!(delete,|u:&Rc<Ui>|{
+            {let mut v=u.view.borrow_mut();if let Some(i)=v.selected.take(){if i<v.regions.len(){v.regions.remove(i);}}
+                if !v.regions.is_empty(){v.selected=Some(0);}}
+            u.controls();
+        });
+        click!(clear,|u:&Rc<Ui>|{{let mut v=u.view.borrow_mut();v.regions.clear();v.selected=None;}u.controls();});
+        click!(rotate_left,|u:&Rc<Ui>|u.selected_action(|r|r.turns=(r.turns+3)%4));
+        click!(rotate_right,|u:&Rc<Ui>|u.selected_action(|r|r.turns=(r.turns+1)%4));
+        let u=self.clone();self.angle.connect_value_changed(move|a|{
+            if !u.changing_angle.get(){u.selected_action(|r|r.angle=(a.value() as f32).to_radians());}
+        });
+        let u=self.clone();self.format.connect_changed(move|_|u.controls());
+        let u=self.clone();self.device.connect_changed(move|_|u.controls());
+        let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
+        let gesture=gtk::GestureDrag::new();gesture.set_button(1);
+        let u=self.clone();gesture.connect_drag_begin(move|_,x,y|{
+            if !u.busy.get(){let mut v=u.view.borrow_mut();
+                if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.drag=Some((x,y,x,y));}}
+        });
+        let u=self.clone();gesture.connect_drag_update(move|g,dx,dy|{
+            if let Some((x,y))=g.start_point(){
+                let mut v=u.view.borrow_mut();
+                if let (Some((x1,y1,_,_)),Some((x2,y2)))=(v.drag,v.to_image(u.canvas.width(),u.canvas.height(),x+dx,y+dy,true)){
+                    v.drag=Some((x1,y1,x2,y2));
+                }
+            }
+            u.canvas.queue_draw();
+        });
+        let u=self.clone();gesture.connect_drag_end(move|g,dx,dy|{
+            if let Some((x,y))=g.start_point(){
+                let mut v=u.view.borrow_mut();
+                if let (Some((x1,y1,_,_)),Some((x2,y2)))=(v.drag.take(),v.to_image(u.canvas.width(),u.canvas.height(),x+dx,y+dy,true)){
+                    if dx.abs()>5. && dy.abs()>5. {
+                        v.regions.push(Region::from_rect(x1,y1,x2,y2));v.selected=Some(v.regions.len()-1);
+                    }else{v.selected=v.regions.iter().rposition(|r|r.contains(x2,y2));}
+                }
+            }
+            u.controls();
+        });
+        self.canvas.add_controller(gesture);
+        // GestureDrag may not recognise a stationary click; use a separate click controller.
+        let click=gtk::GestureClick::new();click.set_button(1);
+        let u=self.clone();click.connect_released(move|_,_,x,y|{
+            if u.busy.get(){return;}
+            {let mut v=u.view.borrow_mut();if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.selected=v.regions.iter().rposition(|r|r.contains(x,y));}}
+            u.controls();
+        });
+        self.canvas.add_controller(click);
+        let u=self.clone();self.window.connect_close_request(move|_|{
+            if u.busy.get(){u.status.set_text("Bitte zuerst den laufenden Vorgang abbrechen oder abschließen.");glib::Propagation::Stop}
+            else{u.save_settings();glib::Propagation::Proceed}
+        });
+        let u=self.clone();glib::timeout_add_local(Duration::from_millis(100),move|| {
+            while let Ok(m)=rx.try_recv(){u.receive(m);}
+            if !u.window.is_visible(){return glib::ControlFlow::Break;}
+            if u.busy.get() && u.progress.fraction()==0. {u.progress.pulse();}
+            glib::ControlFlow::Continue
+        });
+        self.controls();
+    }
+}
+
+fn main() {
+    let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan").build();
+    app.connect_activate(|app|{
+        if let Some(window)=app.active_window(){window.present();return;}
+        let (ui,rx)=Ui::new(app);ui.connect(rx);ui.window.present();ui.refresh();
+    });
+    app.run();
+}

@@ -1,0 +1,51 @@
+name: Linux x64
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install GTK4 and SANE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev nasm pkg-config xvfb xauth sane-utils
+      - name: Install Rust
+        run: rustup update stable
+      - name: Tests
+        run: cargo +stable test --release
+      - name: Build
+        run: cargo +stable build --release
+      - name: GUI-Starttest
+        run: |
+          set +e
+          GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a timeout 8s ./target/release/fotoscan
+          result=$?
+          set -e
+          if [ "$result" -ne 124 ]; then
+            echo "FotoScan exited unexpectedly (code $result)"
+            exit 1
+          fi
+      - name: Package
+        run: |
+          version=$(cargo +stable metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          name="FotoScan-v${version}-Linux-x64"
+          mkdir -p "dist/$name"
+          install -m 755 target/release/fotoscan "dist/$name/FotoScan"
+          install -m 644 assets/fotoscan.svg "dist/$name/io.github.User14558.FotoScan.svg"
+          install -m 644 assets/io.github.User14558.FotoScan.desktop "dist/$name/"
+          install -m 644 README.md "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FotoScan-v${{ env.VERSION }}-Linux-x64
+          path: dist/FotoScan-v${{ env.VERSION }}-Linux-x64.tar.gz
+          if-no-files-found: error

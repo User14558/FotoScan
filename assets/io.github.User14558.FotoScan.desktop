@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FotoScan
+Comment=Papierfotos scannen und digitalisieren
+Exec=FotoScan
+Icon=io.github.User14558.FotoScan
+Terminal=false
+Categories=Graphics;Scanning;Photography;

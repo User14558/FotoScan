@@ -102,19 +102,33 @@ fn points(level:&Level,reference:Affine,n:usize)->Vec<Point>{
     out
 }
 fn score(points:&[Point],target:&Level,map:Affine)->f32{
-    // Pearson correlation is invariant to an additive brightness change
-    // and a small uniform contrast change.
-    let (mut n,mut sx,mut sy,mut xx,mut yy,mut xy)=(0usize,0f64,0f64,0f64,0f64,0f64);
+    // Robust weighted Pearson correlation. A few dark dust grains must
+    // not pull the geometric registration toward their own positions.
+    let mut pairs=Vec::with_capacity(points.len());
+    let (mut sx,mut sy,mut xx,mut yy,mut xy)=(0f64,0f64,0f64,0f64,0f64);
     for p in points{
         if let Some(b)=target.at(map.map(p.u,p.v)){
             let a=gray(p.rgb) as f64;let b=gray(b) as f64;
-            n+=1;sx+=a;sy+=b;xx+=a*a;yy+=b*b;xy+=a*b;
+            pairs.push((a,b));sx+=a;sy+=b;xx+=a*a;yy+=b*b;xy+=a*b;
         }
     }
+    let n=pairs.len();
     if n<64||n*100<points.len()*98{return -1.;}
     let nn=n as f64;let vx=xx-sx*sx/nn;let vy=yy-sy*sy/nn;
     if vx<nn*16.||vy<nn*16.{return -1.;}
-    ((xy-sx*sy/nn)/(vx*vy).sqrt()) as f32
+    let gain=((xy-sx*sy/nn)/vy).clamp(0.7,1.3);
+    let offset=(sx-gain*sy)/nn;
+    let (mut weight,mut ax,mut ay,mut axx,mut ayy,mut axy)=(0f64,0f64,0f64,0f64,0f64,0f64);
+    for (a,b) in pairs{
+        let error=(a-gain*b-offset).abs();
+        let w=(8./error.max(8.)).powi(2);
+        weight+=w;ax+=w*a;ay+=w*b;axx+=w*a*a;ayy+=w*b*b;axy+=w*a*b;
+    }
+    if weight<nn*0.25{return -1.;}
+    let vx=axx-ax*ax/weight;let vy=ayy-ay*ay/weight;
+    if vx<weight*16.||vy<weight*16.{return -1.;}
+    // Penalize excluding large portions of an unrelated image.
+    ((axy-ax*ay/weight)/(vx*vy).sqrt()-0.08*(1.-weight/nn)) as f32
 }
 fn optimize(points:&[Point],target:&Level,mut map:Affine,initial:Affine,steps:&[f32],cancel:&AtomicBool)->Result<(Affine,f32),String>{
     let mut best=score(points,target,map);
@@ -398,6 +412,34 @@ mod tests{
         let b=registered.matches[1].map.map(0.,0.);
         assert!((a.0-422.).abs()<0.5&&(a.1-240.).abs()<0.5,"{a:?}");
         assert!((b.0-142.).abs()<0.5&&(b.1-167.).abs()<0.5,"{b:?}");
+    }
+    #[test]
+    fn fractional_shift_and_rotation_are_refined(){
+        let cancel=AtomicBool::new(false);
+        let first=frame(30,40,(70,65));
+        let true_region=Region{cx:169.4,cy:152.7,width:200.,height:150.,angle:1.4_f32.to_radians(),turns:0};
+        let true_map=Affine::for_region(&true_region,0);
+        let (s,c)=true_region.angle.sin_cos();
+        // Render the displaced image from the same reference using a
+        // fractional translation and rotation; the first scan's dust
+        // island is replaced by the underlying synthetic photo content.
+        let mut clean=(*first.image).clone();
+        for y in 65..68{for x in 70..73{clean.put_pixel(30+x,40+y,photo(x,y));}}
+        let im=RgbImage::from_fn(360,270,|x,y|{
+            let dx=x as f32+0.5-true_region.cx;let dy=y as f32+0.5-true_region.cy;
+            let u=c*dx+s*dy;let v=-s*dx+c*dy;
+            if u.abs()<100.&&v.abs()<75.{
+                let p=sample(&clean,130.+u,115.+v).unwrap_or([248.;3]);
+                Rgb(p.map(|v|v.round() as u8))
+            }else{Rgb([248;3])}
+        });
+        let approximate=Region{cx:true_region.cx+0.9,cy:true_region.cy-0.8,angle:true_region.angle+0.3_f32.to_radians(),..true_region};
+        let next=Frame{image:Arc::new(im),regions:vec![approximate]};
+        let reg=register(&first,next,600,None,&cancel,|_|{}).unwrap();
+        for (u,v) in [(0.,0.),(0.65,0.65),(-0.65,-0.65),(0.65,-0.65),(-0.65,0.65)]{
+            let expected=true_map.map(u,v);let actual=reg.matches[0].map.map(u,v);
+            assert!((actual.0-expected.0).hypot(actual.1-expected.1)<0.8,"{expected:?} {actual:?}");
+        }
     }
     #[test]
     fn stationary_and_ambiguous_scans_are_rejected(){

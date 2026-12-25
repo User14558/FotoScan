@@ -1,5 +1,5 @@
 use crate::photos::{Region,crop};
-use chrono::NaiveDate;
+use chrono::{Local,NaiveDate};
 use image::{RgbImage, DynamicImage, ImageFormat};
 use std::{io::{Write},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
 
@@ -14,7 +14,7 @@ pub struct Options {
 }
 
 /// Parse the German date format, with one or two digits for day and month.
-/// The year must contain exactly four digits. An empty field means unknown.
+/// The year must contain exactly four digits. An empty field selects today's local date at export.
 pub fn parse_date(text:&str)->Result<Option<NaiveDate>,String>{
     let text=text.trim();
     if text.is_empty(){return Ok(None);}
@@ -39,7 +39,6 @@ pub fn validate(o:&Options)->Result<(),String> {
         return Err("Ungültiges Präfix für Dateinamen.".into());
     }
     if !["jpg","png","tif"].contains(&o.format.as_str()) {return Err("Unbekanntes Ausgabeformat.".into());}
-    if o.date.is_some() && o.format!="jpg" {return Err("EXIF-Aufnahmedatum wird in dieser Version nur bei JPEG gespeichert.".into());}
     Ok(())
 }
 
@@ -106,21 +105,44 @@ fn encode_jpeg(img:&RgbImage, quality:u8, dpi:Option<u32>, date:Option<NaiveDate
     Ok(out)
 }
 
-fn save_new(folder:&Path,base:&str,ext:&str,bytes:&[u8])->Result<PathBuf,String> {
+// Count numbered photographs with the same date throughout the target folder,
+// independent of prefix and JPEG/PNG/TIFF format. Do not use the first gap.
+fn next_number(folder:&Path,date_stamp:&str)->Result<u64,String>{
+    let mut max=0u64;
+    let entries=std::fs::read_dir(folder).map_err(|e|format!("Zielordner konnte nicht gelesen werden: {e}"))?;
+    for entry in entries {
+        let path=entry.map_err(|e|e.to_string())?.path();
+        let Some(ext)=path.extension().and_then(|s|s.to_str()) else{continue;};
+        if !["jpg","jpeg","png","tif","tiff"].iter().any(|e|ext.eq_ignore_ascii_case(e)){continue;}
+        let Some(stem)=path.file_stem().and_then(|s|s.to_str()) else{continue;};
+        let Some((before,suffix))=stem.rsplit_once('_') else{continue;};
+        if before.rsplit('_').next()!=Some(date_stamp) || suffix.is_empty() ||
+            !suffix.bytes().all(|b|b.is_ascii_digit()) {continue;}
+        let number=suffix.parse::<u64>().map_err(|_|format!("Bildnummer zu groß: {}",path.display()))?;
+        max=max.max(number);
+    }
+    max.checked_add(1).ok_or_else(||"Keine weitere Bildnummer verfügbar.".into())
+}
+
+fn save_new(folder:&Path,prefix:&str,date:NaiveDate,ext:&str,bytes:&[u8])->Result<PathBuf,String> {
+    let date_stamp=date.format("%Y%m%d").to_string();
+    let mut number=next_number(folder,&date_stamp)?;
     let mut tmp=tempfile::NamedTempFile::new_in(folder).map_err(|e|e.to_string())?;
     tmp.write_all(bytes).map_err(|e|e.to_string())?;
     tmp.as_file().sync_all().map_err(|e|e.to_string())?;
     // Atomic no-clobber publication; even a concurrent export cannot overwrite photographs.
-    for i in 0..100_000 {
-        let fname=if i==0 {format!("{base}.{ext}")} else {format!("{base}_{i:02}.{ext}")};
-        let path=folder.join(fname);
+    loop {
+        let path=folder.join(format!("{prefix}_{date_stamp}_{number:02}.{ext}"));
         match tmp.persist_noclobber(&path) {
             Ok(_)=>return Ok(path),
-            Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>tmp=e.file,
+            Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>{
+                tmp=e.file;
+                number=number.checked_add(1).ok_or("Keine weitere Bildnummer verfügbar.")?
+                    .max(next_number(folder,&date_stamp)?);
+            }
             Err(e)=>return Err(e.error.to_string()),
         }
     }
-    Err("Keine freien Dateinamen mehr verfügbar.".into())
 }
 
 pub fn export(
@@ -129,13 +151,16 @@ pub fn export(
 )->Result<usize,String> {
     validate(o)?;
     if regions.is_empty(){return Err("Kein Fotobereich ausgewählt.".into());}
+    // Resolve the date once at the beginning of each export, in the user's
+    // local timezone. All photos in this batch retain that same date.
+    let date=o.date.unwrap_or_else(||Local::now().date_naive());
     let mut saved=0;
     for r in regions {
         if cancel.load(Ordering::Acquire) {return Err(format!("Export abgebrochen. {saved} Fotos bereits gespeichert."));}
         let result=(||{
             let cropped=crop(img,r);
             let bytes=match o.format.as_str() {
-                "jpg"=>encode_jpeg(&cropped,o.quality,o.dpi,o.date)?,
+                "jpg"=>encode_jpeg(&cropped,o.quality,o.dpi,Some(date))?,
                 "png"|"tif"=>{
                     let mut cursor=std::io::Cursor::new(Vec::new());
                     DynamicImage::ImageRgb8(cropped).write_to(&mut cursor,
@@ -144,9 +169,7 @@ pub fn export(
                 },
                 _=>return Err("Unbekanntes Ausgabeformat.".to_string()),
             };
-            let base=if let Some(date)=o.date {format!("{}_{}",o.prefix,date.format("%Y%m%d"))}
-            else{o.prefix.clone()};
-            save_new(&o.folder,&base,&o.format,&bytes)
+            save_new(&o.folder,&o.prefix,date,&o.format,&bytes)
         })();
         match result {
             Ok(path)=>{saved+=1;on_saved(saved,&path);}
@@ -189,14 +212,78 @@ mod tests {
             quality:95,dpi:Some(600),date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,32.,32.);
         assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
-        assert!(dir.path().join("Foto_20010506.jpg").is_file());
         assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
+        assert!(dir.path().join("Foto_20010506_02.jpg").is_file());
+        assert!(!dir.path().join("Foto_20010506.jpg").exists());
+    }
+    #[test]
+    fn counter_uses_maximum_and_never_fills_an_internal_gap() {
+        let dir=tempfile::tempdir().unwrap();
+        let date=parse_date("6.5.2001").unwrap().unwrap();
+        for name in ["Foto_20010506_01.jpg","Foto_20010506_03.jpg","Foto_20010507_99.jpg",
+                     "Foto_20010506.jpg","Foto_20010506_99.txt"] {
+            std::fs::write(dir.path().join(name),b"existing").unwrap();
+        }
+        let next=save_new(dir.path(),"Foto",date,"jpg",b"new").unwrap();
+        assert_eq!(next.file_name().unwrap(),"Foto_20010506_04.jpg");
+        assert!(!dir.path().join("Foto_20010506_02.jpg").exists());
+        assert_eq!(std::fs::read(dir.path().join("Foto_20010506_03.jpg")).unwrap(),b"existing");
+        // Another date begins independently despite the previous export.
+        let other=parse_date("8.5.2001").unwrap().unwrap();
+        let next=save_new(dir.path(),"Foto",other,"jpg",b"new").unwrap();
+        assert_eq!(next.file_name().unwrap(),"Foto_20010508_01.jpg");
+    }
+    #[test]
+    fn counter_is_shared_by_date_across_formats_and_prefixes() {
+        let dir=tempfile::tempdir().unwrap();
+        let date=parse_date("6.5.2001").unwrap().unwrap();
+        std::fs::write(dir.path().join("Urlaub_20010506_99.JPEG"),b"existing").unwrap();
+        let next=save_new(dir.path(),"Foto",date,"png",b"new").unwrap();
+        assert_eq!(next.file_name().unwrap(),"Foto_20010506_100.png");
+        let next=save_new(dir.path(),"Feier",date,"tif",b"new").unwrap();
+        assert_eq!(next.file_name().unwrap(),"Feier_20010506_101.tif");
+    }
+    #[test]
+    fn blank_date_uses_today_for_filename_and_jpeg_exif() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(600),date:None};
+        let r=Region::from_rect(0.,0.,32.,32.);
+        let before=Local::now().date_naive();
+        let mut files=Vec::new();
+        export(&img,&[r],&o,&AtomicBool::new(false),|_,p|files.push(p.to_path_buf())).unwrap();
+        let after=Local::now().date_naive();
+        let file=files.first().unwrap();
+        let name=file.file_name().unwrap().to_str().unwrap();
+        let bytes=std::fs::read(file).unwrap();
+        let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
+        let f=exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap();
+        // This assertion also handles a test started immediately before midnight.
+        assert!([before,after].iter().any(|date|{
+            name==format!("Foto_{}_01.jpg",date.format("%Y%m%d")) &&
+                f.display_value().to_string()==format!("{} 00:00:00",date.format("%Y-%m-%d"))
+        }));
+    }
+    #[test]
+    fn date_can_be_used_for_png_and_tiff_export() {
+        let dir=tempfile::tempdir().unwrap();
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        let r=Region::from_rect(0.,0.,32.,32.);
+        let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
+            quality:95,dpi:Some(600),date:parse_date("06.12.2010").unwrap()};
+        assert_eq!(export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
+        assert!(dir.path().join("Foto_20101206_01.png").is_file());
+        o.format="tif".into();
+        assert_eq!(export(&img,&[r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
+        assert!(dir.path().join("Foto_20101206_02.tif").is_file());
     }
     #[test]
     fn does_not_overwrite() {
         let dir=tempfile::tempdir().unwrap();
-        let a=save_new(dir.path(),"Foto","jpg",b"old").unwrap();
-        let b=save_new(dir.path(),"Foto","jpg",b"new").unwrap();
+        let date=parse_date("6.5.2001").unwrap().unwrap();
+        let a=save_new(dir.path(),"Foto",date,"jpg",b"old").unwrap();
+        let b=save_new(dir.path(),"Foto",date,"jpg",b"new").unwrap();
         assert_ne!(a,b);
         assert_eq!(std::fs::read(a).unwrap(),b"old");
     }

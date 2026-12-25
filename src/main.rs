@@ -172,9 +172,9 @@ impl Ui {
         if !qualities.set_active_id(Some(&cfg.quality.to_string())) {qualities.set_active_id(Some("95"));}
         row(&sidebar,"JPEG-Qualität",&qualities);
         let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);row(&sidebar,"Dateiname / Präfix",&prefix);
-        let date=gtk::Entry::new();date.set_placeholder_text(Some("z. B. 6.5.2001"));
-        date.set_tooltip_text(Some("Optional: T.M.JJJJ oder TT.MM.JJJJ. Für EXIF wird 00:00:00 als technischer Platzhalter für die unbekannte Uhrzeit verwendet."));
-        row(&sidebar,"Aufnahmedatum (JPEG, optional)",&date);
+        let date=gtk::Entry::new();date.set_placeholder_text(Some("z. B. 6.5.2001; leer = heute"));
+        date.set_tooltip_text(Some("T.M.JJJJ oder TT.MM.JJJJ. Ohne Eingabe wird das heutige lokale Datum verwendet. Bei JPEG wird es auch in EXIF geschrieben (Uhrzeit als technischer Platzhalter 00:00:00)."));
+        row(&sidebar,"Aufnahmedatum (leer = heute)",&date);
         let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");sidebar.append(&export_button);
         let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
             .min_content_width(320).child(&sidebar).build();
@@ -224,7 +224,7 @@ impl Ui {
         self.rotate_right.set_sensitive(!busy&&selected.is_some());self.angle.set_sensitive(!busy&&selected.is_some());
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality.set_sensitive(!busy&&self.format()=="jpg");
-        self.date.set_sensitive(!busy&&self.format()=="jpg");self.export_button.set_sensitive(!busy&&n>0);
+        self.date.set_sensitive(!busy);self.export_button.set_sensitive(!busy&&n>0);
         self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
         self.changing_angle.set(true);
         self.angle.set_value(selected.as_ref().map(|r|r.angle.to_degrees() as f64).unwrap_or(0.));
@@ -324,11 +324,9 @@ impl Ui {
         let Some(img)=img else{return;};
         let date_text=self.date.text().trim().to_string();
         let format=self.format();
-        let date=if format!="jpg" {None}else{
-            match export::parse_date(&date_text) {
-                Ok(d)=>d,
-                Err(e)=>{self.status.set_text(&e);return;}
-            }
+        let date=match export::parse_date(&date_text) {
+            Ok(d)=>d,
+            Err(e)=>{self.status.set_text(&e);return;}
         };
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
             format,quality:self.quality(),date,dpi};

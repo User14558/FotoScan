@@ -4,7 +4,7 @@
 
 FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Benutzeroberfläche verwendet GTK4. Der Canon CanoScan LiDE 400 ist das erste Zielgerät; es wird kein Canon-spezifischer Treiber eingebaut.
 
-**Entwicklungsstand: v0.1.1**
+**Entwicklungsstand: v0.1.2**
 
 ## Funktionen
 
@@ -15,8 +15,8 @@ FotoScan ist eine in Rust entwickelte Anwendung zur Digitalisierung von Papierfo
 - Bereiche manuell durch Aufziehen ergänzen, durch Anklicken auswählen und einzeln löschen.
 - Ausgewählten Fotobereich neigen oder für den Export um 90 Grad drehen.
 - JPEG-Ausgabe mit MozJPEG (Voreinstellung: 95 %), alternativ PNG und TIFF.
-- Optionales gemeinsames EXIF-Aufnahmedatum für die JPEGs eines Exportvorgangs, z. B. `6.5.2001` oder `06.12.2010`, ohne Uhrzeiteingabe.
-- Sichere, kollisionsfreie Dateinamen mit _01, _02 usw.; bereits vorhandene Dateien werden nie überschrieben.
+- Gemeinsames Aufnahmedatum für den Export, z. B. `6.5.2001` oder `06.12.2010`, ohne Uhrzeiteingabe. Ohne Eingabe wird das heutige lokale Datum verwendet; bei JPEG wird es auch in EXIF geschrieben.
+- Sichere, kollisionsfreie Dateinamen mit Datum und Zähler ab `_01`. Pro Datum wird im Zielordner die höchste vorhandene Nummer gesucht und um 1 erhöht, unabhängig von Präfix und Bildformat. Lücken unterhalb der höchsten noch vorhandenen Nummer bleiben frei; Dateien werden nie überschrieben.
 - JPEG-Scanauflösung als JFIF-Dichte übernehmen. Bei importierten Scanbildern wird keine DPI-Zahl angenommen.
 - Fortschritt, Abbruch, zuletzt verwendete Scanner-, Zielordner- und Ausgabe-Einstellungen.
 - Kein KI-Filter, keine Farbrestauration, keine automatische Schärfung. Bei gedrehten Fotos ist eine einmalige bilineare Interpolation für das Geraderichten erforderlich.
@@ -34,11 +34,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.1-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.2-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen. Ein zusätzliches ZIP-Archiv entfällt; das TAR.GZ-Archiv einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.1-Linux-x64.tar.gz
-cd FotoScan-v0.1.1-Linux-x64
+tar -xzf FotoScan-v0.1.2-Linux-x64.tar.gz
+cd FotoScan-v0.1.2-Linux-x64
 ./FotoScan
 ```
 
@@ -49,12 +49,16 @@ Kein Wine und keine Rust-Installation zum Starten notwendig. GTK4 und SANE müss
 1. Scanner über USB anschließen, FotoScan öffnen und nach Scannern suchen.
 2. Fotos mit Abstand voneinander auf die Glasfläche legen; sie dürfen auch am Glasrand liegen. Den Deckel schließen, möglichst etwas sichtbare Hintergrundfläche lassen. 600 dpi einstellen und **Scannen** anklicken. Ein Scan verwendet die vom Backend voreingestellte Fläche.
 3. FotoScan zeigt danach das Scanbild samt erkannten Fotobereichen. Gelb markiert die Auswahl. Fehlende Bereiche mit gedrückter linker Maustaste aufziehen; unerwünschte Bereiche auswählen und löschen. Neigung und 90-Grad-Ausgabedrehung lassen sich pro Auswahl ändern.
-4. Zielordner, Dateiformat und Qualität einstellen. Bei JPEG optional das gemeinsame ursprüngliche Aufnahmedatum im Format `T.M.JJJJ` oder `TT.MM.JJJJ` eingeben, z. B. `6.5.2001`. Es kann leer bleiben. Für das EXIF-Feld DateTimeOriginal wird `00:00:00` lediglich als technischer Platzhalter der unbekannten Uhrzeit verwendet, damit Programme wie FotoSort das Datum lesen können. Der Dateiname enthält nur das Datum (z. B. `Foto_20010506.jpg`).
+4. Zielordner, Dateiformat und Qualität einstellen. Das gemeinsame Aufnahmedatum im Format `T.M.JJJJ` oder `TT.MM.JJJJ` eingeben, z. B. `6.5.2001`. Bleibt das Feld leer, gilt das lokale Datum beim Start des Exports. Bei JPEG wird dieses Datum als DateTimeOriginal gespeichert; `00:00:00` ist der technische Platzhalter für die unbekannte Uhrzeit, damit Programme wie FotoSort das Datum lesen können. Die Dateinamen lauten beispielsweise `Foto_20010506_01.jpg`, `Foto_20010506_02.jpg` usw.
 5. **Fotos speichern** erzeugt einzelne Dateien. Anschließend die nächsten Fotos auflegen und erneut scannen. Der vorherige Scan bleibt bis zum erfolgreichen Laden des nächsten Scans im Speicher, aber nicht automatisch auf der Festplatte.
+
+### Dateinummerierung
+
+Die Nummerierung richtet sich nach den vorhandenen JPG-, JPEG-, PNG-, TIF- und TIFF-Dateien des gewählten Zielordners mit demselben Datum und einem numerischen Endzusatz. Sind beispielsweise `Foto_20010506_01.jpg` und `Foto_20010506_03.jpg` vorhanden, erhält das nächste Foto die Nummer `04`. Die Lücke `02` bleibt frei. Die Nummerierung ist pro Datum und Zielordner unabhängig vom Präfix und Ausgabeformat. Ab `99` folgt `100`. Es gibt keine zusätzliche Nummernhistorie: Wird die höchste vorhandene Nummer gelöscht, richtet sich die nächste Nummer nach dem danach verbleibenden Maximum.
 
 ## Hinweise zum ersten Entwicklungsstand
 
-Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für Zuschnitt und Export verwendet. Das Aufnahmedatum kann derzeit nur für den gesamten JPEG-Export gesetzt werden, nicht pro Foto. PNG und TIFF enthalten in v0.1.1 keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
+Die automatische Erkennung schätzt den Hintergrund aus der gesamten Scanfläche und berücksichtigt schmale, gleichmäßige Scanner-Randstreifen. Fotos dürfen am Rand oder in einer Ecke liegen. Sehr helle oder weiße Fotoränder, überlappende Fotos und nicht unterscheidbare Hintergründe können weiterhin zu ungenauen Ergebnissen führen. Vor dem Speichern die Rahmen kontrollieren. Die Vorschau zeigt den Scan in verkleinerter Darstellung; die Originalauflösung wird für Zuschnitt und Export verwendet. Das Aufnahmedatum gilt für den gesamten Export, nicht pro Foto. PNG und TIFF verwenden das Datum im Dateinamen, enthalten in v0.1.2 aber keine zusätzlich geschriebenen EXIF-/DPI-Angaben. Beim Abbrechen eines Exports bleiben bereits vollständig gespeicherte Dateien erhalten.
 
 Die Geräteoptionen können sich je nach Scanner unterscheiden. Die verbesserte Randerkennung sollte an realen Scanbildern kontrolliert werden.
 

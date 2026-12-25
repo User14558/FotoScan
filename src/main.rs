@@ -92,7 +92,8 @@ struct Ui {
     browse:gtk::Button,
     format:gtk::ComboBoxText,
     quality:gtk::ComboBoxText,
-    half_resolution:gtk::CheckButton,
+    quality_row:gtk::Box,
+    storage_resolution:gtk::ComboBoxText,
     prefix:gtk::Entry,
     date:gtk::Entry,
     export_button:gtk::Button,
@@ -101,6 +102,10 @@ struct Ui {
     view:Rc<RefCell<View>>,
     busy:Cell<bool>,
     changing_angle:Cell<bool>,
+    changing_storage_resolution:Cell<bool>,
+    storage_limit:Cell<Option<u32>>,
+    preferred_output_dpi:Cell<u32>,
+    saved_date:RefCell<String>,
     cancel:Arc<AtomicBool>,
     tx:mpsc::Sender<Message>,
     saved_device:RefCell<String>,
@@ -119,12 +124,24 @@ fn combo(items:&[(&str,&str)],active:&str)->gtk::ComboBoxText {
     if !c.set_active_id(Some(active)){c.set_active(Some(0));}
     c
 }
-fn row(parent:&gtk::Box, name:&str, widget:&impl IsA<gtk::Widget>) {
-    parent.append(&label(name));parent.append(widget);
+fn row(parent:&gtk::Box,name:&str,widget:&impl IsA<gtk::Widget>)->gtk::Box {
+    let line=gtk::Box::new(gtk::Orientation::Horizontal,6);
+    let name=label(name);name.set_width_chars(17);line.append(&name);
+    widget.set_hexpand(true);line.append(widget);parent.append(&line);
+    line
+}
+const DATE_HELP:&str="T.M.JJ oder T.M.JJJJ. Zweistellige Jahreszahlen werden zum jüngsten passenden Jahr ergänzt. Leer = heutiges Datum.";
+fn canonical_date(date:Option<chrono::NaiveDate>)->String {
+    date.map(|d|d.format("%d.%m.%Y").to_string()).unwrap_or_default()
 }
 impl Ui {
     fn new(app:&gtk::Application)->(Rc<Self>,mpsc::Receiver<Message>) {
-        let cfg=Settings::load();
+        Self::with_settings(app,Settings::load())
+    }
+    fn with_settings(app:&gtk::Application,cfg:Settings)->(Rc<Self>,mpsc::Receiver<Message>) {
+        let saved_date=canonical_date(export::parse_date(&cfg.date).unwrap_or(None));
+        let preferred_output_dpi=if export::DPI_VALUES.contains(&cfg.output_dpi){cfg.output_dpi}else{600};
+        let configured_scan_dpi=if export::DPI_VALUES.contains(&cfg.dpi){cfg.dpi}else{600};
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
             .default_width(1120).default_height(790).build();
@@ -133,11 +150,12 @@ impl Ui {
         let top=gtk::Box::new(gtk::Orientation::Horizontal,8);
         let device=gtk::ComboBoxText::new();device.set_hexpand(true);
         let refresh=button("Scanner suchen");
-        let resolution=combo(&[("150","150 dpi"),("300","300 dpi"),("600","600 dpi"),("1200","1200 dpi")],&cfg.dpi.to_string());
+        let resolution=combo(&[("150","150 dpi"),("300","300 dpi"),("600","600 dpi"),("1200","1200 dpi")],&configured_scan_dpi.to_string());
+        resolution.set_tooltip_text(Some("Scanauflösung – Auflösung für die Erkennung und Bilderfassung"));
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let open=button("Bild öffnen");
         let cancel_button=button("Abbrechen");
-        top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&resolution);
+        top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&label("Scanauflösung"));top.append(&resolution);
         top.append(&scan);top.append(&open);top.append(&cancel_button);root.append(&top);
 
         let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -149,53 +167,67 @@ impl Ui {
         let caption=label("Bereich aufziehen zum Hinzufügen · Anklicken zum Auswählen");
         caption.add_css_class("dim-label");caption.set_wrap(true);left.append(&caption);
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
-        let sidebar=gtk::Box::new(gtk::Orientation::Vertical,8);margin(&sidebar,8);
+        let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
         let count=label("Keine Fotos erkannt");count.add_css_class("title-3");sidebar.append(&count);
-        let detect=button("Fotos automatisch erkennen");sidebar.append(&detect);
-        let whole=button("Gesamten Scan als Foto");sidebar.append(&whole);
-        let controls=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        let detect=button("Fotos erkennen");detect.set_tooltip_text(Some("Fotos automatisch erkennen"));
+        let whole=button("Gesamter Scan");whole.set_tooltip_text(Some("Gesamten Scan als Foto übernehmen"));
+        let recognition=gtk::Box::new(gtk::Orientation::Horizontal,5);
+        detect.set_hexpand(true);whole.set_hexpand(true);
+        recognition.append(&detect);recognition.append(&whole);sidebar.append(&recognition);
+        let controls=gtk::Box::new(gtk::Orientation::Horizontal,5);
         let delete=button("Auswahl löschen");let clear=button("Alle löschen");
+        delete.set_hexpand(true);clear.set_hexpand(true);
         controls.append(&delete);controls.append(&clear);sidebar.append(&controls);
         let angle=gtk::SpinButton::with_range(-90.,90.,0.01);angle.set_digits(2);
-        row(&sidebar,"Neigung des ausgewählten Bereichs (°)",&angle);
-        let turns=gtk::Box::new(gtk::Orientation::Horizontal,6);
-        let rotate_left=button("↶ 90°");let rotate_right=button("↷ 90°");
-        rotate_left.set_hexpand(true);rotate_right.set_hexpand(true);
-        turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
+        angle.set_width_chars(6);angle.set_max_width_chars(6);
+        angle.set_tooltip_text(Some("Neigung des ausgewählten Bereichs in Grad"));
+        let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
+        let rotate_left=button("↶");let rotate_right=button("↷");
+        rotate_left.set_tooltip_text(Some("90° gegen den Uhrzeigersinn drehen"));
+        rotate_right.set_tooltip_text(Some("90° im Uhrzeigersinn drehen"));
+        turns.append(&label("Neigung"));turns.append(&angle);
+        turns.append(&label("Drehung"));turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let heading=label("Ausgabe");heading.add_css_class("title-3");sidebar.append(&heading);
-        let folder_box=gtk::Box::new(gtk::Orientation::Horizontal,6);
-        let folder=gtk::Entry::new();folder.set_text(&cfg.directory);folder.set_hexpand(true);
+        let folder_box=gtk::Box::new(gtk::Orientation::Horizontal,5);
+        let folder=gtk::Entry::new();folder.set_text(&cfg.directory);folder.set_hexpand(true);folder.set_width_chars(10);
         let browse=button("…");browse.set_tooltip_text(Some("Zielordner auswählen"));
-        folder_box.append(&folder);folder_box.append(&browse);row(&sidebar,"Zielordner",&folder_box);
+        folder_box.append(&folder);folder_box.append(&browse);
+        sidebar.append(&label("Zielordner"));sidebar.append(&folder_box);
         let format=combo(&[("jpg","JPEG (MozJPEG)"),("png","PNG"),("tif","TIFF")],&cfg.format);
         row(&sidebar,"Dateiformat",&format);
         let qualities=gtk::ComboBoxText::new();
         for q in (50..=100).step_by(5) {qualities.append(Some(&q.to_string()),&format!("{q} %"));}
         if !qualities.set_active_id(Some(&cfg.quality.to_string())) {qualities.set_active_id(Some("95"));}
-        row(&sidebar,"JPEG-Qualität",&qualities);
-        let half_resolution=gtk::CheckButton::with_label("1200-dpi-Scan mit 600 dpi speichern");
-        half_resolution.set_active(cfg.half_resolution);
-        half_resolution.set_tooltip_text(Some("Nur für einen mit 1200 dpi aufgenommenen Scan. Geraderichten und Verkleinern erfolgen in einem Lanczos3-Schritt."));
-        sidebar.append(&half_resolution);
-        let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);row(&sidebar,"Dateiname / Präfix",&prefix);
-        let date=gtk::Entry::new();date.set_placeholder_text(Some("z. B. 6.5.2001; leer = heute"));
-        date.set_tooltip_text(Some("T.M.JJJJ oder TT.MM.JJJJ. Ohne Eingabe wird das heutige lokale Datum verwendet. Bei JPEG wird es auch in EXIF geschrieben (Uhrzeit als technischer Platzhalter 00:00:00)."));
-        row(&sidebar,"Aufnahmedatum (leer = heute)",&date);
-        let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");sidebar.append(&export_button);
+        let quality_row=row(&sidebar,"JPEG-Qualität",&qualities);
+        let storage_resolution=gtk::ComboBoxText::new();
+        storage_resolution.set_tooltip_text(Some("Speicherauflösung des tatsächlich geladenen Scans. Ohne bekannte Scanauflösung bleibt die ursprüngliche Pixelzahl erhalten."));
+        row(&sidebar,"Speicherauflösung",&storage_resolution);
+        let prefix=gtk::Entry::new();prefix.set_text(&cfg.prefix);prefix.set_width_chars(10);
+        row(&sidebar,"Dateipräfix",&prefix);
+        let date=gtk::Entry::new();date.set_placeholder_text(Some("leer = heute"));
+        date.set_text(&saved_date);date.set_width_chars(10);
+        date.set_tooltip_text(Some(DATE_HELP));
+        row(&sidebar,"Aufnahmedatum",&date);
+        let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");
+        margin(&export_button,6);
+        // Keep the save button outside the scrollable settings.
         let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width(320).child(&sidebar).build();
-        paned.set_end_child(Some(&scroll));paned.set_resize_end_child(false);paned.set_shrink_end_child(false);
-        paned.set_position(750);root.append(&paned);
+            .min_content_width(330).propagate_natural_width(true).vexpand(true).child(&sidebar).build();
+        let right=gtk::Box::new(gtk::Orientation::Vertical,0);
+        right.append(&scroll);right.append(&export_button);
+        paned.set_end_child(Some(&right));paned.set_resize_end_child(false);paned.set_shrink_end_child(false);
+        paned.set_position(730);root.append(&paned);
         let status=label("Bereit");status.set_wrap(true);status.set_selectable(true);
         let progress=gtk::ProgressBar::new();progress.set_show_text(true);
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
             window,canvas,device,refresh,resolution,scan,open,cancel_button,detect,whole,delete,clear,
-            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,half_resolution,prefix,date,export_button,
+            rotate_left,rotate_right,angle,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),
-            changing_angle:Cell::new(false),cancel:Arc::new(AtomicBool::new(false)),tx,
+            changing_angle:Cell::new(false),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            preferred_output_dpi:Cell::new(preferred_output_dpi),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
         });
@@ -213,10 +245,54 @@ impl Ui {
     fn settings(&self)->Settings {
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
             dpi:self.dpi(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
-            prefix:self.prefix.text().to_string(),half_resolution:self.half_resolution.is_active()}
+            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone()}
     }
     fn save_settings(&self) {
         if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
+    }
+    fn output_dpi(&self)->Option<u32> {
+        self.storage_resolution.active_id().and_then(|s|s.parse().ok())
+    }
+    fn refresh_storage_resolution(&self) {
+        let limit={
+            let v=self.view.borrow();
+            // The input selector describes the next scan, not this image.
+            if v.image.is_some(){v.dpi}else{Some(self.dpi())}
+        };
+        if self.storage_limit.get()==limit && self.storage_resolution.active_id().is_some(){return;}
+        self.storage_limit.set(limit);
+        self.changing_storage_resolution.set(true);
+        self.storage_resolution.remove_all();
+        if let Some(max)=limit {
+            for dpi in export::DPI_VALUES.into_iter().filter(|&dpi|dpi<=max) {
+                self.storage_resolution.append(Some(&dpi.to_string()),&format!("{dpi} dpi"));
+            }
+            let selected=self.preferred_output_dpi.get().min(max);
+            if !self.storage_resolution.set_active_id(Some(&selected.to_string())){self.storage_resolution.set_active(Some(0));}
+        }else{
+            self.storage_resolution.append(Some("original"),"Originalgröße");
+            self.storage_resolution.set_active(Some(0));
+        }
+        self.changing_storage_resolution.set(false);
+    }
+    fn normalize_date(&self)->Result<Option<chrono::NaiveDate>,String> {
+        match export::parse_date(self.date.text().as_str()) {
+            Ok(date)=>{
+                let canonical=canonical_date(date);
+                if self.date.text().as_str()!=canonical.as_str(){self.date.set_text(&canonical);}
+                self.saved_date.replace(canonical);
+                let was_invalid=self.date.has_css_class("error");
+                self.date.remove_css_class("error");self.date.set_tooltip_text(Some(DATE_HELP));
+                if was_invalid&&!self.busy.get(){self.status.set_text("Aufnahmedatum übernommen.");}
+                Ok(date)
+            },
+            Err(e)=>{
+                // Never replace the last valid value in settings.
+                self.date.add_css_class("error");self.date.set_tooltip_text(Some(&e));
+                self.status.set_text(&e);
+                Err(e)
+            }
+        }
     }
     fn controls(&self) {
         let busy=self.busy.get();
@@ -231,8 +307,10 @@ impl Ui {
         self.delete.set_sensitive(!busy&&selected.is_some());self.rotate_left.set_sensitive(!busy&&selected.is_some());
         self.rotate_right.set_sensitive(!busy&&selected.is_some());self.angle.set_sensitive(!busy&&selected.is_some());
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
-        self.prefix.set_sensitive(!busy);self.quality.set_sensitive(!busy&&self.format()=="jpg");
-        self.half_resolution.set_sensitive(!busy&&self.view.borrow().dpi==Some(1200));
+        self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
+        self.quality.set_sensitive(!busy&&self.format()=="jpg");
+        self.refresh_storage_resolution();
+        self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(!busy&&n>0);
         self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
         self.changing_angle.set(true);
@@ -333,14 +411,10 @@ impl Ui {
             let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi,v.scan_info.clone())
         };
         let Some(img)=img else{return;};
-        let date_text=self.date.text().trim().to_string();
         let format=self.format();
-        let date=match export::parse_date(&date_text) {
-            Ok(d)=>d,
-            Err(e)=>{self.status.set_text(&e);return;}
-        };
+        let date=match self.normalize_date(){Ok(d)=>d,Err(_)=>return};
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
-            format,quality:self.quality(),date,dpi,scan_info,half_resolution:self.half_resolution.is_active()&&dpi==Some(1200)};
+            format,quality:self.quality(),date,dpi,scan_info,output_dpi:self.output_dpi()};
         if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
         self.save_settings();self.begin("Fotos werden gespeichert …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();
@@ -448,6 +522,20 @@ impl Ui {
             if !u.changing_angle.get(){u.selected_action(|r|r.angle=(a.value() as f32).to_radians());}
         });
         let u=self.clone();self.format.connect_changed(move|_|u.controls());
+        let u=self.clone();self.resolution.connect_changed(move|_|u.controls());
+        let u=self.clone();self.storage_resolution.connect_changed(move|_|{
+            if !u.changing_storage_resolution.get(){
+                if let Some(dpi)=u.output_dpi(){u.preferred_output_dpi.set(dpi);}
+            }
+        });
+        let u=self.clone();self.date.connect_activate(move|_|{
+            if u.normalize_date().is_ok(){u.save_settings();}
+        });
+        let focus=gtk::EventControllerFocus::new();
+        let u=self.clone();focus.connect_leave(move|_|{
+            if !u.busy.get() && u.normalize_date().is_ok(){u.save_settings();}
+        });
+        self.date.add_controller(focus);
         let u=self.clone();self.device.connect_changed(move|_|u.controls());
         let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
         let gesture=gtk::GestureDrag::new();gesture.set_button(1);
@@ -486,7 +574,7 @@ impl Ui {
         self.canvas.add_controller(click);
         let u=self.clone();self.window.connect_close_request(move|_|{
             if u.busy.get(){u.status.set_text("Bitte zuerst den laufenden Vorgang abbrechen oder abschließen.");glib::Propagation::Stop}
-            else{u.save_settings();glib::Propagation::Proceed}
+            else{let _=u.normalize_date();u.save_settings();glib::Propagation::Proceed}
         });
         let u=self.clone();glib::timeout_add_local(Duration::from_millis(100),move|| {
             while let Ok(m)=rx.try_recv(){u.receive(m);}
@@ -505,4 +593,55 @@ fn main() {
         let (ui,rx)=Ui::new(app);ui.connect(rx);ui.window.present();ui.refresh();
     });
     app.run();
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    #[test]
+    #[ignore="requires a graphical display (CI runs this test under Xvfb)"]
+    fn gui_controls_date_and_resolution() {
+        gtk::init().unwrap();
+        let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan.Test")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
+        let (ui,_rx)=Ui::with_settings(&app,cfg);
+        ui.controls();
+        assert_eq!(ui.output_dpi(),Some(600));
+        assert_eq!(ui.date.text().as_str(),"06.05.2001");
+        ui.date.set_text("3.4.85");
+        assert!(ui.normalize_date().is_ok());
+        assert_eq!(ui.date.text().as_str(),"03.04.1985");
+        ui.date.set_text("31.2.2000");
+        assert!(ui.normalize_date().is_err());
+        assert_eq!(ui.settings().date,"03.04.1985");
+        ui.date.set_text("01.01.9999");
+        assert!(ui.normalize_date().is_err());
+        assert_eq!(ui.settings().date,"03.04.1985");
+        ui.date.set_text("");
+        assert_eq!(ui.normalize_date().unwrap(),None);
+        assert!(ui.settings().date.is_empty());
+        ui.preferred_output_dpi.set(1200);
+        ui.resolution.set_active_id(Some("300"));
+        ui.controls();
+        assert_eq!(ui.output_dpi(),Some(300));
+        // A subsequent change to the next scan cannot alter the current scan's DPI.
+        {
+            let mut view=ui.view.borrow_mut();
+            view.image=Some(Arc::new(RgbImage::new(32,32)));
+            view.dpi=Some(600);
+        }
+        ui.resolution.set_active_id(Some("1200"));ui.controls();
+        assert_eq!(ui.output_dpi(),Some(600));
+        ui.view.borrow_mut().dpi=None;ui.controls();
+        assert_eq!(ui.output_dpi(),None);
+        assert!(!ui.storage_resolution.is_sensitive());
+        ui.format.set_active_id(Some("png"));ui.controls();
+        assert!(!ui.quality_row.is_visible());
+        // The footer is a sibling of the scroll area, so it remains accessible.
+        let footer_parent=ui.export_button.parent().unwrap();
+        assert!(footer_parent.downcast::<gtk::Box>().is_ok());
+        ui.window.close();
+    }
 }

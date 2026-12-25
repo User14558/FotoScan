@@ -21,6 +21,8 @@ jobs:
         run: rustup update stable
       - name: Tests
         run: cargo +stable test --release
+      - name: GUI interaction test
+        run: GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a cargo +stable test --release gui_controls_date_and_resolution -- --ignored
       - name: Build
         run: cargo +stable build --release
       - name: GUI-Starttest

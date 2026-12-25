@@ -397,21 +397,24 @@ fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
 }
 // Separable Lanczos3 filter. A table of fractional phases avoids computing
 // trigonometric functions for every output pixel. The wider kernel when
-// halving the resolution also provides the necessary anti-aliasing low-pass.
+// reducing the resolution also provides the necessary anti-aliasing low-pass.
 const PHASES:usize=2048;
+// 1200 -> 150 dpi is the widest supported reduction (8:1).
+const MAX_TAPS:usize=48;
 struct Lanczos {
     radius:i32,
-    weights:Vec<[f32;12]>,
+    weights:Vec<[f32;MAX_TAPS]>,
 }
 impl Lanczos {
-    fn new(half_resolution:bool)->Self {
-        let scale=if half_resolution {2.} else {1.};
-        let radius=if half_resolution {6} else {3};
+    fn new(reduction:u32)->Self {
+        let reduction=reduction.clamp(1,8);
+        let scale=reduction as f32;
+        let radius=3*reduction as i32;
         let sinc=|x:f32| {if x.abs()<1e-6 {1.} else {let a=x*std::f32::consts::PI; a.sin()/a}};
         let mut weights=Vec::with_capacity(PHASES);
         for phase in 0..PHASES {
             let frac=phase as f32/PHASES as f32;
-            let mut kernel=[0.;12];
+            let mut kernel=[0.;MAX_TAPS];
             for j in 0..2*radius {
                 let x=(j as f32-radius as f32+1.-frac)/scale;
                 kernel[j as usize]=if x.abs()<3. {sinc(x)*sinc(x/3.)} else {0.};
@@ -422,11 +425,11 @@ impl Lanczos {
         }
         Self{radius,weights}
     }
-    fn axis(&self,pos:f32,limit:u32)->([usize;12],&[f32;12]) {
+    fn axis(&self,pos:f32,limit:u32)->([usize;MAX_TAPS],&[f32;MAX_TAPS]) {
         let floor=pos.floor();
         let phase=((pos-floor)*PHASES as f32).round() as usize;
         let (base,phase)=if phase==PHASES {(floor as i32+1,0)}else{(floor as i32,phase)};
-        let mut indices=[0;12];
+        let mut indices=[0;MAX_TAPS];
         for j in 0..self.radius*2 {
             indices[j as usize]=(base-self.radius+1+j).clamp(0,limit as i32-1) as usize;
         }
@@ -456,14 +459,15 @@ impl Lanczos {
     }
 }
 pub fn crop(img:&RgbImage,r:&Region)->RgbImage {
-    crop_scaled(img,r,false)
+    crop_scaled(img,r,1)
 }
-pub fn crop_scaled(img:&RgbImage,r:&Region,half_resolution:bool)->RgbImage {
-    let factor=if half_resolution {0.5} else {1.};
+pub fn crop_scaled(img:&RgbImage,r:&Region,reduction:u32)->RgbImage {
+    let reduction=reduction.clamp(1,8);
+    let factor=1./reduction as f32;
     let (w,h)=((r.width*factor).round().max(1.) as u32,(r.height*factor).round().max(1.) as u32);
     // Exact integer crops are lossless; tilted crops and scaled crops use
     // the same single-pass inverse mapping with Lanczos3.
-    let out=if !half_resolution && r.angle.abs()<0.00001
+    let out=if reduction==1 && r.angle.abs()<0.00001
         && r.cx-r.width/2.>=0. && r.cy-r.height/2.>=0.
         && (r.cx-r.width/2.).round() as u32+w<=img.width()
         && (r.cy-r.height/2.).round() as u32+h<=img.height()
@@ -471,7 +475,7 @@ pub fn crop_scaled(img:&RgbImage,r:&Region,half_resolution:bool)->RgbImage {
         image::imageops::crop_imm(img,(r.cx-r.width/2.).round() as u32,(r.cy-r.height/2.).round() as u32,w,h).to_image()
     }else{
         let mut out=RgbImage::new(w,h);
-        let filter=Lanczos::new(half_resolution);
+        let filter=Lanczos::new(reduction);
         let (s,c)=r.angle.sin_cos();
         // Parallelize only independent output rows, sharing the scan and
         // kernel table read-only. No full-size intermediate rotated image.
@@ -573,25 +577,28 @@ mod tests {
     #[test]
     fn lanczos_preserves_pixel_centres_and_flat_colors() {
         let img=RgbImage::from_fn(40,40,|x,y|Rgb([x as u8*3,y as u8*3,87]));
-        let filter=Lanczos::new(false);
+        let filter=Lanczos::new(1);
         for (x,y) in [(0,0),(7,5),(21,19),(39,39)] {
             assert_eq!(filter.sample(&img,x as f32+0.5,y as f32+0.5),img.get_pixel(x,y).0);
         }
         let flat=RgbImage::from_pixel(100,100,Rgb([23,111,205]));
         let r=Region{cx:50.,cy:50.,width:60.,height:40.,angle:0.123,turns:0};
-        for half in [false,true] {
-            let out=crop_scaled(&flat,&r,half);
-            assert_eq!(out.dimensions(),if half {(30,20)}else{(60,40)});
+        for reduction in [1,2,4,8] {
+            let out=crop_scaled(&flat,&r,reduction);
+            assert_eq!(out.dimensions(),((60.0_f32/reduction as f32).round() as u32,(40.0_f32/reduction as f32).round() as u32));
             assert!(out.pixels().all(|p|p.0==[23,111,205]));
         }
     }
     #[test]
     fn half_resolution_antialiases_checkerboard() {
-        let img=RgbImage::from_fn(100,100,|x,y|Rgb([if (x+y)%2==0 {0}else{255};3]));
-        let r=Region::from_rect(10.,10.,90.,90.);
-        let out=crop_scaled(&img,&r,true);
-        assert_eq!(out.dimensions(),(40,40));
-        assert!(out.pixels().all(|p|(126..=129).contains(&p[0])));
+        for reduction in [2,4,8] {
+            // Avoid edge extension at the large support of the 8:1 filter.
+            let img=RgbImage::from_fn(160,160,|x,y|Rgb([if (x+y)%2==0 {0}else{255};3]));
+            let r=Region::from_rect(40.,40.,120.,120.);
+            let out=crop_scaled(&img,&r,reduction);
+            assert_eq!(out.dimensions(),(80/reduction,80/reduction));
+            assert!(out.pixels().all(|p|(126..=129).contains(&p[0])));
+        }
     }
     #[test]
     fn white_is_empty() {

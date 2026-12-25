@@ -1,5 +1,5 @@
 use crate::{photos::{Region,crop,crop_scaled},scanner::ScanInfo};
-use chrono::{Local,NaiveDate};
+use chrono::{Datelike,Local,NaiveDate};
 use image::{RgbImage, DynamicImage, ImageFormat};
 use std::{io::{Write},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
 
@@ -10,28 +10,51 @@ pub struct Options {
     pub format: String,
     pub quality: u8,
     pub dpi: Option<u32>,
-    pub half_resolution: bool,
+    pub output_dpi: Option<u32>,
     pub date: Option<NaiveDate>,
     pub scan_info: Option<ScanInfo>,
 }
 
-/// Parse the German date format, with one or two digits for day and month.
-/// The year must contain exactly four digits. An empty field selects today's local date at export.
+/// Parse a German date. One or two year digits select the latest matching
+/// year not later than the current year. A future day in that year is
+/// invalid, rather than silently moving it into the previous century.
 pub fn parse_date(text:&str)->Result<Option<NaiveDate>,String>{
+    parse_date_at(text,Local::now().date_naive())
+}
+fn parse_date_at(text:&str,today:NaiveDate)->Result<Option<NaiveDate>,String>{
     let text=text.trim();
     if text.is_empty(){return Ok(None);}
-    let error="Ungültiges Aufnahmedatum. Bitte T.M.JJJJ eingeben (z. B. 6.5.2001) oder leer lassen.";
+    let error="Ungültiges Aufnahmedatum. Bitte T.M.JJ oder T.M.JJJJ eingeben (z. B. 6.5.01) oder leer lassen.";
     let parts:Vec<&str>=text.split('.').collect();
     if parts.len()!=3 || !(1..=2).contains(&parts[0].len()) ||
-        !(1..=2).contains(&parts[1].len()) || parts[2].len()!=4 ||
+        !(parts[2].len()==4 || (1..=2).contains(&parts[2].len())) ||
         parts.iter().any(|p|!p.bytes().all(|b|b.is_ascii_digit())) {
         return Err(error.into());
     }
     let day=parts[0].parse::<u32>().map_err(|_|error.to_string())?;
     let month=parts[1].parse::<u32>().map_err(|_|error.to_string())?;
-    let year=parts[2].parse::<i32>().map_err(|_|error.to_string())?;
-    if year==0 {return Err(error.into());}
-    NaiveDate::from_ymd_opt(year,month,day).map(Some).ok_or_else(||error.to_string())
+    let mut year=parts[2].parse::<i32>().map_err(|_|error.to_string())?;
+    if parts[2].len()<4 {
+        year+=today.year().div_euclid(100)*100;
+        if year>today.year(){year-=100;}
+    }
+    if year<1 {return Err(error.into());}
+    let date=NaiveDate::from_ymd_opt(year,month,day).ok_or_else(||error.to_string())?;
+    if date>today{return Err("Das Aufnahmedatum darf nicht in der Zukunft liegen.".into());}
+    Ok(Some(date))
+}
+
+pub const DPI_VALUES:[u32;4]=[150,300,600,1200];
+/// Determine the integer downsampling ratio and effective output density.
+/// For imports the input DPI is unknown; preserve pixels and omit DPI.
+pub fn resolution_plan(scan:Option<u32>,output:Option<u32>)->Result<(u32,Option<u32>),String>{
+    match (scan,output) {
+        (None,None)=>Ok((1,None)),
+        (Some(input),None) if DPI_VALUES.contains(&input)=>Ok((1,Some(input))),
+        (Some(input),Some(output)) if DPI_VALUES.contains(&input)&&DPI_VALUES.contains(&output)&&output<=input=>
+            Ok((input/output,Some(output))),
+        _=>Err("Die Speicherauflösung darf die tatsächliche Scanauflösung nicht überschreiten. Bei geöffneten Bildern ohne bekannte Auflösung bleibt die Pixelzahl erhalten.".into()),
+    }
 }
 
 pub fn validate(o:&Options)->Result<(),String> {
@@ -41,6 +64,8 @@ pub fn validate(o:&Options)->Result<(),String> {
         return Err("Ungültiges Präfix für Dateinamen.".into());
     }
     if !["jpg","png","tif"].contains(&o.format.as_str()) {return Err("Unbekanntes Ausgabeformat.".into());}
+    if o.date.is_some_and(|date|date>Local::now().date_naive()){return Err("Das Aufnahmedatum darf nicht in der Zukunft liegen.".into());}
+    resolution_plan(o.dpi,o.output_dpi)?;
     Ok(())
 }
 
@@ -198,13 +223,12 @@ pub fn export(
     // Resolve the date once at the beginning of each export, in the user's
     // local timezone. All photos in this batch retain that same date.
     let date=o.date.unwrap_or_else(||Local::now().date_naive());
+    let (reduction,output_dpi)=resolution_plan(o.dpi,o.output_dpi)?;
     let mut saved=0;
     for r in regions {
         if cancel.load(Ordering::Acquire) {return Err(format!("Export abgebrochen. {saved} Fotos bereits gespeichert."));}
         let result=(||{
-            let half=o.half_resolution&&o.dpi==Some(1200);
-            let cropped=if half {crop_scaled(img,r,true)}else{crop(img,r)};
-            let output_dpi=if half {Some(600)}else{o.dpi};
+            let cropped=if reduction>1 {crop_scaled(img,r,reduction)}else{crop(img,r)};
             let bytes=match o.format.as_str() {
                 "jpg"=>encode_jpeg(&cropped,o.quality,output_dpi,Some(date),o.scan_info.as_ref())?,
                 "png"|"tif"=>{
@@ -255,7 +279,7 @@ mod tests {
         let scan=ScanInfo{device:crate::scanner::Device{id:"pixma:example".into(),make:"Canon".into(),model:"CanoScan LiDE 400".into()},
             digitized:NaiveDate::from_ymd_opt(2026,12,25).unwrap().and_hms_opt(11,30,42).unwrap()};
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),half_resolution:false,date,scan_info:Some(scan)};
+            quality:95,dpi:Some(600),output_dpi:Some(600),date,scan_info:Some(scan)};
         let r=Region::from_rect(0.,0.,32.,32.);
         export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
         for n in 1..=2{
@@ -279,33 +303,65 @@ mod tests {
         assert_eq!(ascii_field(&exif,exif::Tag::Software),concat!("FotoScan ",env!("CARGO_PKG_VERSION")).as_bytes());
     }
     #[test]
-    fn half_resolution_export_updates_jpeg_density() {
+    fn supported_resolutions_export_correct_dimensions_and_density() {
         let dir=tempfile::tempdir().unwrap();
-        let img=RgbImage::from_pixel(100,80,image::Rgb([80,120,160]));
-        let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(1200),half_resolution:true,scan_info:None,date:parse_date("6.5.2001").unwrap()};
-        let r=Region::from_rect(0.,0.,100.,80.);
-        export(&img,&[r],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
-        let bytes=std::fs::read(dir.path().join("Foto_20010506_01.jpg")).unwrap();
-        assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(50,40));
-        assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
+        let img=RgbImage::from_pixel(160,80,image::Rgb([80,120,160]));
+        let r=Region::from_rect(0.,0.,160.,80.);
+        let date=parse_date("6.5.2001").unwrap();
+        let mut n=0;
+        for input in DPI_VALUES {
+            for output in DPI_VALUES {
+                if output>input {
+                    assert!(resolution_plan(Some(input),Some(output)).is_err());
+                    continue;
+                }
+                n+=1;
+                let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+                    quality:95,dpi:Some(input),output_dpi:Some(output),scan_info:None,date};
+                export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
+                let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{n:02}.jpg"))).unwrap();
+                let reduction=input/output;
+                assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(160/reduction,80/reduction));
+                assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),output as u16);
+            }
+        }
+        assert_eq!(resolution_plan(None,None).unwrap(),(1,None));
+        assert!(resolution_plan(None,Some(300)).is_err());
+        assert!(resolution_plan(Some(600),Some(200)).is_err());
     }
     #[test]
     fn german_date() {
-        assert_eq!(parse_date("6.5.2001").unwrap(),NaiveDate::from_ymd_opt(2001,5,6));
-        assert_eq!(parse_date("06.12.2010").unwrap(),NaiveDate::from_ymd_opt(2010,12,6));
-        assert_eq!(parse_date(" 29.2.2000 ").unwrap(),NaiveDate::from_ymd_opt(2000,2,29));
-        assert_eq!(parse_date(" ").unwrap(),None);
-        for bad in ["31.4.2010","29.2.2001","0.1.2000","6.5.01","6.5.0000","001.1.2000","1.13.2000","6.5.2001 00:00:00"] {
-            assert!(parse_date(bad).is_err(),"unexpected valid date: {bad}");
+        let today=NaiveDate::from_ymd_opt(2026,12,25).unwrap();
+        let parse=|s|parse_date_at(s,today);
+        for (text,year,month,day) in [("6.5.2001",2001,5,6),("06.12.2010",2010,12,6),(" 29.2.2000 ",2000,2,29),
+            ("6.5.01",2001,5,6),("6.5.1",2001,5,6),("3.4.85",1985,4,3),("1.1.99",1999,1,1),
+            ("29.2.00",2000,2,29),("25.12.26",2026,12,25),("1.1.27",1927,1,1)] {
+            assert_eq!(parse(text).unwrap(),NaiveDate::from_ymd_opt(year,month,day),"{text}");
         }
+        assert_eq!(parse(" ").unwrap(),None);
+        for bad in ["31.4.2010","29.2.2001","0.1.2000","6.5.0000","001.1.2000","1.13.2000","6.5.2001 00:00:00","1.1.027","29.2.01"] {
+            assert!(parse(bad).is_err(),"unexpected valid date: {bad}");
+        }
+        for future in ["26.12.2026","26.12.26","1.1.2027"] {
+            assert_eq!(parse(future).unwrap_err(),"Das Aufnahmedatum darf nicht in der Zukunft liegen.");
+        }
+    }
+    #[test]
+    fn export_rejects_future_date() {
+        let dir=tempfile::tempdir().unwrap();
+        let date=Local::now().date_naive().succ_opt().unwrap();
+        let o=Options{folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
+            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:Some(date)};
+        let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
+        assert!(export(&img,&[Region::from_rect(0.,0.,32.,32.)],&o,&AtomicBool::new(false),|_,_|{}).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
     }
     #[test]
     fn export_uses_date_without_time_in_filename() {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:parse_date("6.5.2001").unwrap()};
+            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:parse_date("6.5.2001").unwrap()};
         let r=Region::from_rect(0.,0.,32.,32.);
         assert_eq!(export(&img,&[r.clone(),r],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),2);
         assert!(dir.path().join("Foto_20010506_01.jpg").is_file());
@@ -344,7 +400,7 @@ mod tests {
         let dir=tempfile::tempdir().unwrap();
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:None};
+            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:None};
         let r=Region::from_rect(0.,0.,32.,32.);
         let before=Local::now().date_naive();
         let mut files=Vec::new();
@@ -367,7 +423,7 @@ mod tests {
         let img=RgbImage::from_pixel(32,32,image::Rgb([80,120,160]));
         let r=Region::from_rect(0.,0.,32.,32.);
         let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-            quality:95,dpi:Some(600),half_resolution:false,scan_info:None,date:parse_date("06.12.2010").unwrap()};
+            quality:95,dpi:Some(600),output_dpi:Some(600),scan_info:None,date:parse_date("06.12.2010").unwrap()};
         assert_eq!(export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap(),1);
         assert!(dir.path().join("Foto_20101206_01.png").is_file());
         o.format="tif".into();

@@ -121,7 +121,8 @@ struct Ui {
     scan:gtk::Button,
     scan_mode:gtk::ComboBoxText,
     comparison_caption:gtk::Label,
-    compare:gtk::ComboBoxText,
+    compare:gtk::Box,
+    compare_buttons:[gtk::ToggleButton;4],
     compare_detail:gtk::Button,
     dust_series:RefCell<Option<DustSeries>>,
     comparison:RefCell<Option<Comparison>>,
@@ -129,7 +130,6 @@ struct Ui {
     rotation:gtk::ComboBoxText,
     trim_label:gtk::Label,
     trim:gtk::SpinButton,
-    count:gtk::Label,
     folder:gtk::Entry,
     browse:gtk::Button,
     format:gtk::ComboBoxText,
@@ -261,7 +261,7 @@ impl Ui {
         resolution.set_tooltip_text(Some("Vom gewählten Scanner gemeldete Farbscan-Auflösungen. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let cancel_button=button("Abbrechen");
-        top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&label("Scanauflösung"));top.append(&resolution);
+        top.append(&label("Scanner"));top.append(&device);top.append(&refresh);
         root.append(&top);
 
         let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -272,9 +272,15 @@ impl Ui {
         left.append(&canvas);
         let caption=label("Das oberste Foto wird automatisch erkannt.");
         caption.add_css_class("dim-label");caption.set_wrap(true);caption.set_hexpand(true);
-        let compare=combo(&[("1","Scan 1"),("2","Scan 2"),("3","Scan 3"),("corrected","Verbessertes Bild")],"corrected");
-        compare.set_tooltip_text(Some("Alle drei ausgerichteten Originalscans und das verbesserte Bild vergleichen. Gespeichert wird immer das verbesserte Bild."));
-        compare.set_visible(false);
+        let compare=gtk::Box::new(gtk::Orientation::Horizontal,4);
+        compare.set_hexpand(true);compare.set_halign(gtk::Align::Start);
+        let compare_buttons=["Scan 1","Scan 2","Scan 3","Verbessertes Bild"].map(gtk::ToggleButton::with_label);
+        for (i,b) in compare_buttons.iter().enumerate(){
+            if i>0{b.set_group(Some(&compare_buttons[0]));}
+            b.set_tooltip_text(Some("Bildansicht auswählen. Gespeichert wird immer das verbesserte Bild."));
+            compare.append(b);
+        }
+        compare_buttons[3].set_active(true);compare.set_visible(false);
         let compare_detail=button("Korrekturdetail");
         compare_detail.set_tooltip_text(Some("Alle Korrekturstellen mit Vorher/Nachher-Ausschnitten durchblättern"));
         compare_detail.set_visible(false);
@@ -283,13 +289,14 @@ impl Ui {
         left.append(&caption_row);
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
+        let scan_heading=label("Scannen");scan_heading.add_css_class("title-3");sidebar.append(&scan_heading);
+        row(&sidebar,"Scanauflösung",&resolution);
         let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
         scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
         let scan_row=gtk::Box::new(gtk::Orientation::Horizontal,4);
         scan_mode.set_hexpand(true);
         scan_row.append(&label("Scanmodus"));scan_row.append(&scan_mode);
         scan_row.append(&scan);scan_row.append(&cancel_button);sidebar.append(&scan_row);
-        let count=label("Kein Foto erkannt");count.add_css_class("title-3");sidebar.append(&count);
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
         let rotation=combo(&[("0","0°"),("1","90°"),("2","180°"),("3","270°")],"0");
         rotation.set_tooltip_text(Some("Absolute Drehung des Fotos im Uhrzeigersinn"));
@@ -337,8 +344,8 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
-            rotation,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
+            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_buttons,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
+            rotation,trim_label,trim,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
             changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
@@ -533,7 +540,7 @@ impl Ui {
         self.scan.set_label(step.unwrap_or(if self.scan_mode.active_id().as_deref()==Some("triple"){"Scan 1/3"}else{"Scannen"}));
         self.rotation.set_sensitive(editable&&selected.is_some());
         let compared=self.comparison.borrow().is_some();
-        self.comparison_caption.set_text(if compared{"Bildansicht"}else{"Das oberste Foto wird automatisch erkannt."});
+        self.comparison_caption.set_visible(!compared);
         self.compare.set_visible(compared);
         self.compare.set_sensitive(editable);
         self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|!c.details.is_empty()));
@@ -545,7 +552,6 @@ impl Ui {
         self.refresh_trim_unit();self.trim.set_sensitive(!busy);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
-        self.count.set_text(if n==1{"Foto erkannt"}else{"Kein Foto erkannt"});
         self.changing_rotation.set(true);
         self.rotation.set_active_id(Some(&selected.as_ref().map(|r|r.turns%4).unwrap_or(0).to_string()));
         self.changing_rotation.set(false);
@@ -573,7 +579,7 @@ impl Ui {
         });
     }
     fn clear_comparison(&self){
-        self.comparison.borrow_mut().take();self.compare.set_active_id(Some("corrected"));
+        self.comparison.borrow_mut().take();self.compare_buttons[3].set_active(true);
     }
     fn cancel_operation(&self){
         if self.busy.get(){
@@ -925,7 +931,7 @@ impl Ui {
                         if let Some(series)=series{
                             let original=self.view.borrow_mut().preview.take();
                             self.comparison.replace(original.map(|original|Comparison{original,second,third,details:outcome.details,position:Rc::new(Cell::new(0))}));
-                            self.compare.set_active_id(Some("corrected"));
+                            self.compare_buttons[3].set_active(true);
                             *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,dpi:Some(series.dpi),scan_info:Some(series.info)};
                             self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Bildansichten und Korrekturdetails prüfen.",outcome.spots,outcome.pixels),true);
                         }else{self.end("Dreifachscan: Referenz fehlt.",false);}
@@ -973,10 +979,11 @@ impl Ui {
         }
         let v=self.view.borrow();
         let compare=self.comparison.borrow();
-        let surface=match (compare.as_ref(),self.compare.active_id().as_deref()){
-            (Some(c),Some("1"))=>Some(&c.original),
-            (Some(c),Some("2"))=>Some(&c.second),
-            (Some(c),Some("3"))=>Some(&c.third),
+        let active=self.compare_buttons.iter().position(|b|b.is_active()).unwrap_or(3);
+        let surface=match (compare.as_ref(),active){
+            (Some(c),0)=>Some(&c.original),
+            (Some(c),1)=>Some(&c.second),
+            (Some(c),2)=>Some(&c.third),
             _=>v.preview.as_ref(),
         };
         if let (Some(r),Some(surface),Some(img))=(v.regions.first(),surface,v.image.as_ref()){
@@ -996,7 +1003,10 @@ impl Ui {
         click!(export_button,|u:&Rc<Ui>|u.export());
         click!(cancel_button,|u:&Rc<Ui>|u.cancel_operation());
         click!(compare_detail,|u:&Rc<Ui>|u.show_comparison_detail());
-        let u=self.clone();self.compare.connect_changed(move|_|u.canvas.queue_draw());
+        for button in &self.compare_buttons{
+            let canvas=self.canvas.clone();
+            button.connect_toggled(move|b|{if b.is_active(){canvas.queue_draw();}});
+        }
         let u=self.clone();self.scan_mode.connect_changed(move|_|u.controls());
         let u=self.clone();self.rotation.connect_changed(move|rotation|{
             if !u.changing_rotation.get(){
@@ -1064,16 +1074,19 @@ mod ui_tests {
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
-        // Scanner, search and resolution stay in the top row; mode and
-        // scan actions share the first row of the right-hand settings.
+        // Scanner selection stays at the top. The scan heading, scan DPI
+        // and mode/action row are the first three widgets in the sidebar.
         let first_row=ui.device.parent().unwrap();
         let scan_row=ui.scan_mode.parent().unwrap();
         assert_eq!(ui.refresh.parent().unwrap(),first_row);
-        assert_eq!(ui.resolution.parent().unwrap(),first_row);
         assert_ne!(first_row,scan_row);
         let sidebar=scan_row.parent().unwrap();
-        assert_eq!(sidebar.first_child().unwrap(),scan_row);
-        assert_eq!(ui.count.parent().unwrap(),sidebar);
+        let heading=sidebar.first_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(heading.text().as_str(),"Scannen");
+        let resolution_row=ui.resolution.parent().unwrap();
+        assert_eq!(heading.next_sibling().unwrap(),resolution_row);
+        assert_eq!(resolution_row.parent().unwrap(),sidebar);
+        assert_eq!(resolution_row.next_sibling().unwrap(),scan_row);
         assert_eq!(ui.scan.parent().unwrap(),scan_row);
         assert_eq!(ui.cancel_button.parent().unwrap(),scan_row);
         assert_eq!(ui.scan_mode.next_sibling().unwrap(),ui.scan.clone().upcast::<gtk::Widget>());
@@ -1273,15 +1286,20 @@ mod ui_tests {
         reopened.window.close();
         // Each original view uses the same geometry, but selecting one
         // never changes which high-resolution image is saved.
-        assert_eq!(ui.compare.active_id().as_deref(),Some("corrected"));
-        for (id,expected) in [("1",0x00505a64u32),("2",0x0078828c),("3",0x0096a0aa)]{
-            assert!(ui.compare.set_active_id(Some(id)));
+        assert!(ui.compare_buttons[3].is_active());
+        for (i,expected) in [0x00505a64u32,0x0078828c,0x0096a0aa].into_iter().enumerate(){
+            ui.compare_buttons[i].set_active(true);
+            assert!(ui.compare_buttons[i].is_active());
+            assert_eq!(ui.compare_buttons.iter().filter(|b|b.is_active()).count(),1);
             let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
             let cr=cairo::Context::new(&target).unwrap();ui.draw(&cr,200,200);drop(cr);
             let offset=100*target.stride() as usize+100*4;let data=target.data().unwrap();
             assert_eq!(u32::from_ne_bytes(data[offset..offset+4].try_into().unwrap()) & 0x00ffffff,expected);
             assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
         }
+        ui.compare_buttons[3].set_active(true);
+        assert_eq!(ui.compare_buttons.iter().filter(|b|b.is_active()).count(),1);
+        assert!(ui.compare_buttons[3].is_active());
         let dialog=ui.comparison_dialog().unwrap();
         assert_eq!(dialog.counter.text().as_str(),"2 von 2");
         dialog.toggle.emit_by_name::<()>("clicked",&[]);

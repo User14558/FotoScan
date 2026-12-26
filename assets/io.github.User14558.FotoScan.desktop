@@ -6,3 +6,4 @@ Exec=FotoScan
 Icon=io.github.User14558.FotoScan
 Terminal=false
 Categories=Graphics;Scanning;Photography;
+StartupWMClass=io.github.User14558.FotoScan

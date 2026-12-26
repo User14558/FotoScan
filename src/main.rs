@@ -17,6 +17,25 @@ use std::{
     time::Duration,
 };
 
+const APP_ID:&str="io.github.User14558.FotoScan";
+const ICON_RESOURCE_PATH:&str="/io/github/User14558/FotoScan/icons";
+
+/// Register the embedded vector icon before creating any application window.
+/// This also works when only the executable is copied or started from a
+/// different working directory.
+fn register_app_icon(){
+    static REGISTER:std::sync::Once=std::sync::Once::new();
+    REGISTER.call_once(||{
+        let bytes=glib::Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"),"/fotoscan.gresource")));
+        let resource=gtk::gio::Resource::from_data(&bytes).expect("FotoScan icon resource");
+        gtk::gio::resources_register(&resource);
+        if let Some(display)=gtk::gdk::Display::default(){
+            gtk::IconTheme::for_display(&display).add_resource_path(ICON_RESOURCE_PATH);
+        }
+        gtk::Window::set_default_icon_name(APP_ID);
+    });
+}
+
 enum Message {
     Devices(Vec<scanner::Device>,bool),
     Capabilities(String,Result<scanner::Capabilities,String>),
@@ -346,9 +365,11 @@ impl Ui {
         let configured_scan_dpi=if export::valid_dpi(cfg.dpi){cfg.dpi}else{600};
         let trim_mm=if cfg.additional_margin_mm.is_finite(){(cfg.additional_margin_mm.clamp(0.,photos::MAX_EXTRA_MARGIN_MM)*10.).round()/10.}else{0.};
         let trim_px=if cfg.additional_margin_px.is_finite(){cfg.additional_margin_px.clamp(0.,photos::MAX_EXTRA_MARGIN_PX)}else{0.};
+        register_app_icon();
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
             .default_width(1120).default_height(790).build();
+        window.set_icon_name(Some(APP_ID));
         let root=gtk::Box::new(gtk::Orientation::Vertical,8);margin(&root,12);
         window.set_child(Some(&root));
         let top=gtk::Box::new(gtk::Orientation::Horizontal,8);
@@ -1296,7 +1317,7 @@ impl Ui {
 }
 
 fn main() {
-    let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan").build();
+    let app=gtk::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app|{
         if let Some(window)=app.active_window(){window.present();return;}
         let (ui,rx)=Ui::new(app);ui.connect(rx);ui.window.present();ui.refresh(false);
@@ -1369,6 +1390,16 @@ mod ui_tests {
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
+        // Both the titlebar icon and the default for auxiliary windows
+        // resolve without relying on an installed icon or the working dir.
+        assert_eq!(ui.window.icon_name().as_deref(),Some(APP_ID));
+        assert_eq!(gtk::Window::default_icon_name().as_deref(),Some(APP_ID));
+        let theme=gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
+        assert!(theme.has_icon(APP_ID));
+        let bytes=gtk::gio::resources_lookup_data(
+            "/io/github/User14558/FotoScan/icons/scalable/apps/io.github.User14558.FotoScan.svg",
+            gtk::gio::ResourceLookupFlags::NONE).unwrap();
+        assert_eq!(bytes.as_ref(),include_bytes!("../assets/fotoscan.svg"));
         // Scanner selection stays at the top. The scan heading, scan DPI
         // and mode row are followed by crop controls and scan actions.
         let first_row=ui.device.parent().unwrap();

@@ -16,7 +16,7 @@ jobs:
       - name: Install GTK4 and SANE
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev nasm pkg-config xvfb xauth sane-utils
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libglib2.0-bin nasm pkg-config xvfb xauth sane-utils
       - name: Install Rust
         run: rustup update stable
       - name: Tests
@@ -51,6 +51,7 @@ jobs:
           install -m 755 target/release/fotoscan "dist/$name/FotoScan"
           install -m 644 assets/fotoscan.svg "dist/$name/io.github.User14558.FotoScan.svg"
           install -m 644 assets/io.github.User14558.FotoScan.desktop "dist/$name/"
+          install -m 755 assets/install-desktop.sh "dist/$name/install-desktop.sh"
           install -m 644 README.md "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
       - uses: actions/upload-artifact@v7

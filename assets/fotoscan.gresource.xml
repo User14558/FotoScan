@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/User14558/FotoScan/icons">
+    <file alias="scalable/apps/io.github.User14558.FotoScan.svg">fotoscan.svg</file>
+  </gresource>
+</gresources>

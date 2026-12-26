@@ -1,13 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect x="17" y="13" width="94" height="98" rx="13" fill="#263741"/>
-  <rect x="25" y="21" width="78" height="70" rx="5" fill="#b9d6d5"/>
-  <g transform="translate(36 29) rotate(-8 25 15)">
-    <rect width="50" height="35" rx="2" fill="#faf7ed"/>
-    <rect x="3" y="3" width="44" height="29" fill="#b9d5ea"/>
-    <circle cx="36" cy="12" r="5" fill="#f3bf5c"/>
-    <path d="M3 32 19 13 32 28 40 20 47 29V32Z" fill="#587e62"/>
-  </g>
-  <path d="M24 72H104" stroke="#38b687" stroke-width="4" stroke-linecap="round"/>
-  <rect x="25" y="96" width="78" height="9" rx="4" fill="#15242c"/>
-  <circle cx="91" cy="100.5" r="3" fill="#6ee3a5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Same photo, outline and direction arrow as FotoSort. -->
+  <rect x="7" y="9" width="72" height="57" rx="6" fill="#ffffff" stroke="#286ba5" stroke-width="5"/>
+  <rect x="15" y="17" width="56" height="41" rx="2" fill="#b9dff5"/>
+  <circle cx="57" cy="27" r="6" fill="#f3b83e"/>
+  <path d="M15 58L34 32L49 49L57 40L71 58Z" fill="#42936b"/>
+  <path d="M78 32Q107 32 107 61M95 50L107 63L119 50" fill="none" stroke="#286ba5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Flatbed scanner: visible glass, scan line, front and status LED. -->
+  <path d="M44 88L60 71Q61 69 65 69H108Q111 69 113 72L123 88V111Q123 121 114 121H53Q43 121 43 112V92Q43 90 44 88Z" fill="#91a8b8" stroke="#286ba5" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M44 88L60 71Q61 69 65 69H108Q111 69 113 72L123 88Q124 93 118 93H49Q43 93 44 88Z" fill="#e1edf3" stroke="#286ba5" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M64 76H106L113 86H55Z" fill="#b9dff5" stroke="#286ba5" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M59 82H110" stroke="#42936b" stroke-width="3.5" stroke-linecap="round"/>
+  <rect x="53" y="103" width="28" height="5" rx="2.5" fill="#536f86"/>
+  <circle cx="109" cy="106" r="4.5" fill="#f3b83e" stroke="#286ba5" stroke-width="1.5"/>
 </svg>

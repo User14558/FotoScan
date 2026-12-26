@@ -4,7 +4,7 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.28**
+**Entwicklungsstand: v0.1.29**
 
 ## Bedienung
 
@@ -47,19 +47,27 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.28-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.29-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.28-Linux-x64.tar.gz
-cd FotoScan-v0.1.28-Linux-x64
+tar -xzf FotoScan-v0.1.29-Linux-x64.tar.gz
+cd FotoScan-v0.1.29-Linux-x64
 ./FotoScan
 ```
 
 Kein Wine und keine Rust-Installation zum Starten notwendig. GTK4 und SANE müssen im System installiert sein.
 
+Das FotoScan-Symbol ist in die Programmdatei eingebettet. Für das Anwendungsmenü und die Taskleiste unter KDE Plasma (insbesondere Wayland) kann der entpackte Ordner zusätzlich ohne Administratorrechte registriert werden:
+
+```bash
+./install-desktop.sh
+```
+
+Der Menüeintrag und das Icon werden im benutzerspezifischen XDG-Datenverzeichnis abgelegt. Das Programm bleibt im entpackten Ordner. Nach Verschieben oder Wechsel auf eine neue Version das Skript erneut ausführen.
+
 ## Lokaler Build (für Entwickler)
 
-Rust stable, C-Compiler, NASM, pkg-config und GTK4-Entwicklungsbibliotheken sind erforderlich (CachyOS/Arch beispielsweise `base-devel rust nasm pkgconf gtk4 sane`).
+Rust stable, C-Compiler, NASM, pkg-config, `glib-compile-resources` und GTK4-Entwicklungsbibliotheken sind erforderlich (CachyOS/Arch beispielsweise `base-devel rust nasm pkgconf gtk4 sane`).
 
 ```bash
 cargo test --release

@@ -112,12 +112,22 @@ impl PhotoGeometry{
     fn min_zoom(self)->f64{(1./self.fit).min(1.)}
     fn max_zoom(self)->f64{(8./self.fit).max(1.)}
 }
+// Allow a small, constant screen-space strip of the viewer background
+// beyond each photo edge, without changing the saved crop.
+const PAN_EDGE_MARGIN:f64=16.;
 impl PhotoViewport{
+    fn pan_limits(self,g:PhotoGeometry)->(f64,f64){
+        if self.zoom<=1.000001{return (0.,0.);}
+        let scale=self.zoom*g.fit;
+        let limit=|extent:f64,viewport:f64|{
+            let margin=PAN_EDGE_MARGIN.min(viewport*0.25);
+            ((extent*scale-viewport)*0.5+margin).max(0.)/scale
+        };
+        (limit(g.ow,g.w),limit(g.oh,g.h))
+    }
     fn clamp(mut self,g:PhotoGeometry)->Self{
         self.zoom=self.zoom.clamp(g.min_zoom(),g.max_zoom());
-        let scale=self.zoom*g.fit;
-        let mx=((g.ow-g.w/scale)*0.5).max(0.);
-        let my=((g.oh-g.h/scale)*0.5).max(0.);
+        let (mx,my)=self.pan_limits(g);
         self.x=self.x.clamp(-mx,mx);self.y=self.y.clamp(-my,my);
         self
     }
@@ -1074,7 +1084,7 @@ impl Ui {
         self.zoom_percent.set_text(&format!("{:.0} %",100.*v.zoom*g.fit));
         self.zoom_out.set_sensitive(v.zoom>g.min_zoom()+0.0001);
         self.zoom_in.set_sensitive(v.zoom<g.max_zoom()-0.0001);
-        let can_pan=g.ow*v.zoom*g.fit>g.w+0.1||g.oh*v.zoom*g.fit>g.h+0.1;
+        let (mx,my)=v.pan_limits(g);let can_pan=mx>0.||my>0.;
         self.canvas.set_cursor_from_name(if self.drag_start.get().is_some(){Some("grabbing")}else if can_pan{Some("grab")}else{None});
     }
     fn zoom_by(&self,factor:f64,at:Option<(f64,f64)>){
@@ -1275,8 +1285,19 @@ mod ui_tests {
         let y1=new.y+(point.1-g.h/2.)/(new.zoom*g.fit);
         assert!((y0-y1).abs()<1e-8);
         let dragged=new.dragged(g,1e6,-1e6);
-        assert!((dragged.x+(g.ow-g.w/(new.zoom*g.fit))/2.).abs()<1e-7);
-        assert!((dragged.y-(g.oh-g.h/(new.zoom*g.fit))/2.).abs()<1e-7);
+        let scale=new.zoom*g.fit;
+        // The dragged left and bottom edges have a 16-logical-pixel
+        // strip of background instead of stopping flush at the canvas.
+        let left=g.w/2.+(-g.ow/2.-dragged.x)*scale;
+        let bottom=g.h/2.+(g.oh/2.-dragged.y)*scale;
+        assert!((left-PAN_EDGE_MARGIN).abs()<1e-7);
+        assert!((g.h-bottom-PAN_EDGE_MARGIN).abs()<1e-7);
+        let other=new.dragged(g,-1e6,1e6);
+        let right=g.w/2.+(g.ow/2.-other.x)*scale;
+        let top=g.h/2.+(-g.oh/2.-other.y)*scale;
+        assert!((g.w-right-PAN_EDGE_MARGIN).abs()<1e-7);
+        assert!((top-PAN_EDGE_MARGIN).abs()<1e-7);
+        assert_eq!(PhotoViewport::default().dragged(g,1e6,1e6),PhotoViewport::default());
         assert_eq!(dragged.zoom_to(g,1.,point),PhotoViewport::default());
         let visible=visible_source(g,new,&r,(800,400)).unwrap();
         assert!(SourceRect::full((800,400)).contains(visible));

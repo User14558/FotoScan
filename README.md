@@ -4,14 +4,14 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.26**
+**Entwicklungsstand: v0.1.27**
 
 ## Bedienung
 
 1. Scanner auswählen, Foto möglichst weit oben auflegen und den Deckel schließen. Im rechten Abschnitt **Scannen** die Scanauflösung (z. B. 600 oder 1200 dpi) und den Scanmodus auswählen.
 2. **Scannen** anklicken. Die Vorschau baut sich aus den bereits übertragenen Bildzeilen auf. FotoScan erkennt automatisch genau ein Foto: das mit der obersten Ecke, bei gleicher Höhe das linke.
 3. Sobald die vollständige Fotogrenze zuverlässig erkannt wurde und mindestens 10 mm dahinter erfasst sind, wird der laufende Scan automatisch beendet. Nur vollständige, tatsächlich übertragene Bildzeilen werden verwendet. Die Erkennung wird am Originalscan nochmals überprüft. Bei unsicherer Entscheidung wird die vollständige Scannerfläche verwendet bzw. erneut gescannt. SANE-Backends, die ihre Daten erst am Ende liefern, können nicht vorzeitig beendet werden. Der 10-mm-Abstand ist kein Rand im exportierten Bild.
-4. Nach dem Scan zeigt die Vorschau ausschließlich das geradegerichtete Foto. Die Neigung wird ausschließlich automatisch ermittelt; **Drehung** ermöglicht 0°, 90°, 180° und 270° im Uhrzeigersinn und beginnt bei jedem neuen Foto mit 0°. Die Vorschau übernimmt Drehung und Rand sofort. Nach dem Scan lässt sich das Foto mit dem Mausrad am Mauszeiger vergrößern oder verkleinern und mit gedrückter linker Maustaste verschieben. Plus/Minus, **100 %** (Originalpixelgröße) und **Einpassen** stehen unter dem Bild zur Verfügung. Beim Wechsel der Scanansicht bleibt der sichtbare Ausschnitt erhalten; die Zoomstufe beeinflusst den Export nicht. Manuelles Zeichnen von Fotobereichen, Öffnen fremder Bilder und manuelle Scanbereichsauswahl sind nicht mehr erforderlich.
+4. Nach dem Scan zeigt die Vorschau ausschließlich das geradegerichtete Foto. Die Neigung wird ausschließlich automatisch ermittelt; **Drehung** ermöglicht 0°, 90°, 180° und 270° im Uhrzeigersinn und beginnt bei jedem neuen Foto mit 0°. Die Vorschau übernimmt Drehung und Rand sofort. Nach dem Scan lässt sich das Foto mit dem Mausrad am Mauszeiger vergrößern oder verkleinern und mit gedrückter linker Maustaste verschieben. Am Rand lässt sich das Foto beim Zoomen ein kleines Stück über die Fotokante hinaus verschieben, damit der dunkle Hintergrund sichtbar wird. Plus/Minus, **100 %** (Originalpixelgröße) und **Einpassen** stehen unter dem Bild zur Verfügung. Beim Wechsel der Scanansicht bleibt der sichtbare Ausschnitt erhalten; die Zoomstufe beeinflusst den Export nicht. Manuelles Zeichnen von Fotobereichen, Öffnen fremder Bilder und manuelle Scanbereichsauswahl sind nicht mehr erforderlich.
 5. Zielordner, Dateiformat, Speicherauflösung, JPEG-Qualität, Dateipräfix und Aufnahmedatum wählen. **Foto speichern** legt genau eine Datei an. Für das nächste Foto erneut scannen.
 
 ## Bildqualität und Ausgabe
@@ -47,11 +47,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.26-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.27-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.26-Linux-x64.tar.gz
-cd FotoScan-v0.1.26-Linux-x64
+tar -xzf FotoScan-v0.1.27-Linux-x64.tar.gz
+cd FotoScan-v0.1.27-Linux-x64
 ./FotoScan
 ```
 

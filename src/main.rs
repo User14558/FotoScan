@@ -251,6 +251,8 @@ struct Ui {
     preferred_output_dpi:Cell<u32>,
     preferred_scan_dpi:Cell<u32>,
     changing_scan_resolution:Cell<bool>,
+    scanner_resolutions:RefCell<Vec<u32>>,
+    shown_scan_resolutions:RefCell<Vec<u32>>,
     saved_date:RefCell<String>,
     cancel:Arc<AtomicBool>,
     tx:mpsc::Sender<Message>,
@@ -354,7 +356,7 @@ impl Ui {
         let refresh=button("Scanner suchen");
         refresh.set_tooltip_text(Some("Scannerliste neu suchen und gespeicherte Scanner-Eigenschaften aktualisieren"));
         let resolution=gtk::ComboBoxText::new();
-        resolution.set_tooltip_text(Some("Vom gewählten Scanner gemeldete Farbscan-Auflösungen. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
+        resolution.set_tooltip_text(Some("Vom Scanner gemeldete Farbscan-Auflösungen ab der gewählten Speicherauflösung. Für eine niedrigere Scanauflösung zuerst die Speicherauflösung senken. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let cancel_button=button("Abbrechen");
         top.append(&label("Scanner"));top.append(&device);top.append(&refresh);
@@ -453,7 +455,7 @@ impl Ui {
             rotation,trim_label,trim,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
             changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
-            preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
+            preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),scanner_resolutions:RefCell::new(Vec::new()),shown_scan_resolutions:RefCell::new(Vec::new()),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
         });
@@ -463,13 +465,38 @@ impl Ui {
         self.resolution.active_id().and_then(|s|s.parse().ok())
     }
     fn apply_scan_resolutions(&self,values:&[u32]) {
+        let mut values:Vec<_>=values.iter().copied().filter(|&dpi|export::valid_dpi(dpi)).collect();
+        values.sort_unstable();values.dedup();
+        // Restore the preferred scan DPI on scanner changes. If an older
+        // configuration requests a higher output DPI, use a suitable scan
+        // DPI when the scanner supports it; otherwise use its maximum.
+        let preferred=self.preferred_scan_dpi.get();
+        let target=self.preferred_output_dpi.get();
+        let selected=values.iter().rev().find(|&&dpi|dpi<=preferred&&dpi>=target)
+            .or_else(||values.iter().find(|&&dpi|dpi>=target))
+            .or_else(||values.last()).copied();
+        self.scanner_resolutions.replace(values.clone());
+        self.set_scan_resolution_choices(values,selected);
+        self.refresh_storage_resolution();
+        self.refresh_scan_resolution_choices();
+    }
+    fn set_scan_resolution_choices(&self,values:Vec<u32>,selected:Option<u32>){
+        if *self.shown_scan_resolutions.borrow()==values&&self.scan_dpi()==selected{return;}
+        self.shown_scan_resolutions.replace(values.clone());
         self.changing_scan_resolution.set(true);
         self.resolution.remove_all();
-        for &dpi in values {self.resolution.append(Some(&dpi.to_string()),&format!("{dpi} dpi"));}
-        if let Some(selected)=values.iter().rev().find(|&&n|n<=self.preferred_scan_dpi.get()).or_else(||values.first()){
-            self.resolution.set_active_id(Some(&selected.to_string()));
-        }
+        for dpi in values{self.resolution.append(Some(&dpi.to_string()),&format!("{dpi} dpi"));}
+        if let Some(dpi)=selected{self.resolution.set_active_id(Some(&dpi.to_string()));}
         self.changing_scan_resolution.set(false);
+    }
+    fn refresh_scan_resolution_choices(&self){
+        let minimum=self.output_dpi().unwrap_or(0);
+        let current=self.scan_dpi();
+        let values:Vec<_>=self.scanner_resolutions.borrow().iter().copied().filter(|&dpi|dpi>=minimum).collect();
+        // Output is bounded by the current scan, so filtering the list
+        // never changes its selected value or the scanner geometry.
+        let selected=current.filter(|dpi|values.contains(dpi));
+        self.set_scan_resolution_choices(values,selected);
     }
     fn apply_scan_geometry(&self,geometry:Option<scanner::Geometry>){
         self.scan_geometry.set(geometry);
@@ -564,8 +591,14 @@ impl Ui {
     fn refresh_storage_resolution(&self) {
         let limit={
             let v=self.view.borrow();
-            // The input selector describes the next scan, not this image.
-            if v.image.is_some(){v.dpi}else{self.scan_dpi()}
+            // Bound output by both the selected scan DPI and the actual
+            // source DPI of the current photo. Never upscale either one.
+            match (v.image.is_some(),v.dpi,self.scan_dpi()){
+                (true,Some(source),Some(scan))=>Some(source.min(scan)),
+                (true,dpi,None)=>dpi,
+                (true,None,_)=>None,
+                (false,_,scan)=>scan,
+            }
         };
         if self.storage_limit.get()==limit && self.storage_resolution.active_id().is_some(){return;}
         self.storage_limit.set(limit);
@@ -633,6 +666,8 @@ impl Ui {
         }
     }
     fn controls(&self) {
+        self.refresh_storage_resolution();
+        self.refresh_scan_resolution_choices();
         let busy=self.busy.get();
         let pending=self.dust_series.borrow().is_some();
         let editable=!busy&&!pending;
@@ -653,7 +688,6 @@ impl Ui {
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
         self.quality.set_sensitive(!busy&&self.format()=="jpg");
-        self.refresh_storage_resolution();
         self.refresh_trim_unit();self.trim.set_sensitive(!busy);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
@@ -1211,6 +1245,7 @@ impl Ui {
         let u=self.clone();self.storage_resolution.connect_changed(move|_|{
             if !u.changing_storage_resolution.get(){
                 if let Some(dpi)=u.output_dpi(){u.preferred_output_dpi.set(dpi);}
+                u.refresh_scan_resolution_choices();
             }
         });
         let u=self.clone();self.date.connect_activate(move|_|{
@@ -1375,12 +1410,24 @@ mod ui_tests {
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(1200));
         assert_eq!(ui.output_dpi(),Some(600));
+        // Lower scan resolutions cannot be selected until output is lowered.
+        assert!(!ui.resolution.set_active_id(Some("300")));
+        assert_eq!(ui.scan_dpi(),Some(1200));
+        assert!(!ui.storage_resolution.set_active_id(Some("2400")));
         assert!(ui.resolution.set_active_id(Some("4800")));
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(4800));
         assert!(ui.storage_resolution.set_active_id(Some("4800")));
-        ui.resolution.set_active_id(Some("1200"));
+        ui.preferred_output_dpi.set(4800);
+        ui.refresh_scan_resolution_choices();
+        assert!(!ui.resolution.set_active_id(Some("1200")));
+        assert_eq!(ui.scan_dpi(),Some(4800));
+        assert!(ui.storage_resolution.set_active_id(Some("300")));
+        ui.preferred_output_dpi.set(300);
+        ui.refresh_scan_resolution_choices();
+        assert!(ui.resolution.set_active_id(Some("300")));
         ui.controls();
+        assert_eq!(ui.output_dpi(),Some(300));
         assert_eq!(ui.date.text().as_str(),"06.05.2001");
         ui.date.set_text("3.4.85");
         assert!(ui.normalize_date().is_ok());
@@ -1395,7 +1442,6 @@ mod ui_tests {
         assert_eq!(ui.normalize_date().unwrap(),None);
         assert!(ui.settings().date.is_empty());
         ui.preferred_output_dpi.set(1200);
-        ui.resolution.set_active_id(Some("300"));
         ui.controls();
         assert_eq!(ui.output_dpi(),Some(300));
         // A subsequent change to the next scan cannot alter the current scan's DPI.
@@ -1406,6 +1452,9 @@ mod ui_tests {
         }
         ui.resolution.set_active_id(Some("1200"));ui.controls();
         assert_eq!(ui.output_dpi(),Some(600));
+        assert!(!ui.resolution.set_active_id(Some("300")));
+        assert!(!ui.storage_resolution.set_active_id(Some("1200")));
+        assert_eq!(ui.scan_dpi(),Some(1200));
         assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (mm)");
         assert_eq!(ui.trim.value(),0.);
         assert!((ui.trim_for_dpi(Some(600))-0.5*600./25.4).abs()<0.0001);
@@ -1467,6 +1516,7 @@ mod ui_tests {
         // A recognized scanner with a valid cache must be immediately usable.
         // Its identifier is deliberately fictional: probing it would fail.
         let device=scanner::Device{id:"fake:cached-scanner".into(),make:"Example".into(),model:"Cached".into()};
+        ui.preferred_output_dpi.set(600);
         ui.scanner_cache.borrow_mut().insert(&device,scanner::Capabilities{
             resolutions:vec![150,300,600,4800],geometry:Some(geometry),geometry_dpi:Some(300)
         });

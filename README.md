@@ -4,7 +4,7 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.27**
+**Entwicklungsstand: v0.1.28**
 
 ## Bedienung
 
@@ -16,7 +16,7 @@ FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner u
 
 ## Bildqualität und Ausgabe
 
-- JPEG mit MozJPEG (Standard 95 %), PNG und TIFF. Scan- und Speicherauflösung sind unabhängig einstellbar (Standard 600 dpi), die Ausgabeauflösung überschreitet nicht die tatsächliche Scanauflösung. Geneigte Fotos werden mit einem einzigen antialiasenden Lanczos3-Interpolationsschritt geraderichtet und bei Bedarf verkleinert. Unverdrehte Zuschnitte und 90°-Drehungen benötigen ohne Skalierung keine Interpolation.
+- JPEG mit MozJPEG (Standard 95 %), PNG und TIFF. Scan- und Speicherauflösung sind getrennt einstellbar (Standard 600 dpi). Die Scanauflösung kann nicht kleiner als die Speicherauflösung gewählt werden: Für niedrigere Scanauflösungen zuerst die Speicherauflösung senken. Die Speicherauflösung überschreitet weder die eingestellte noch die tatsächliche Scanauflösung. Geneigte Fotos werden mit einem einzigen antialiasenden Lanczos3-Interpolationsschritt geraderichtet und bei Bedarf verkleinert. Unverdrehte Zuschnitte und 90°-Drehungen benötigen ohne Skalierung keine Interpolation.
 - Automatischer Grundbeschnitt 0,5 mm pro Kante. **Zusätzlicher Rand** (0–5 mm in 0,1-mm-Schritten) vermindert diesen Beschnitt; bei 0,5 mm bleibt die erkannte Grenze erhalten, darüber wird vorhandener Scanrand hinzugenommen. Maßgeblich ist die Scanauflösung, nicht die Speicherauflösung. Die Vorschau stellt den resultierenden Zuschnitt dar. Der Originalscan bleibt unverändert.
 - Aufnahmedatum z. B. `6.5.2001`, `6.5.01` oder `06.12.2010`; automatische Formatierung als TT.MM.JJJJ bei Enter oder Verlassen des Felds. Ungültige Kalenderdaten und zukünftige Daten verhindern den Export. Das zuletzt gültige Datum wird gespeichert. Ohne Eingabe gilt das heutige lokale Datum. Zweistellige Jahresangaben werden dem jüngsten passenden Jahr bis zum aktuellen Jahr zugeordnet.
 - Dateinamen z. B. `Foto_20010506_01.jpg`. Die nächste Nummer richtet sich nach der höchsten vorhandenen Nummer desselben Datums und Zielordners, unabhängig von Präfix und Bildformat. Lücken unterhalb der höchsten noch vorhandenen Nummer werden nicht gefüllt; nach 99 folgt 100. Dateien werden nicht überschrieben. Wird die höchste vorhandene Nummer gelöscht, zählt das verbleibende Maximum.
@@ -47,11 +47,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.27-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.28-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.27-Linux-x64.tar.gz
-cd FotoScan-v0.1.27-Linux-x64
+tar -xzf FotoScan-v0.1.28-Linux-x64.tar.gz
+cd FotoScan-v0.1.28-Linux-x64
 ./FotoScan
 ```
 

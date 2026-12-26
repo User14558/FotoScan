@@ -458,6 +458,46 @@ pub fn detect(full: &RgbImage) -> Vec<Region> {
     result
 }
 
+fn top_edge(r:&Region)->f32{
+    r.corners().iter().map(|p|p.1).fold(f32::INFINITY,f32::min)
+}
+pub(crate) fn bottom_edge(r:&Region)->f32{
+    r.corners().iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max)
+}
+fn left_edge(r:&Region)->f32{
+    r.corners().iter().map(|p|p.0).fold(f32::INFINITY,f32::min)
+}
+pub(crate) fn topmost(regions:Vec<Region>)->Option<Region>{
+    let y=regions.iter().map(top_edge).fold(f32::INFINITY,f32::min);
+    // Allow one pixel of edge-fit rounding for the left-hand tiebreaker.
+    regions.into_iter().filter(|r|top_edge(r)<=y+1.)
+        .min_by(|a,b|left_edge(a).total_cmp(&left_edge(b)))
+}
+pub(crate) fn detect_topmost(img:&RgbImage)->Option<Region>{topmost(detect(img))}
+
+/// A conservative live candidate. Only use actually acquired rows, never
+/// the grey placeholder below them. The trailing edge must have enough
+/// visible contrast and the other edges must either be measurable or be
+/// at the physical scan boundary. Difficult/white-bordered photos fall
+/// back to the full scan rather than risking a premature stop.
+pub(crate) fn live_candidate(img:&RgbImage,px_per_mm:f32)->Option<Region>{
+    if px_per_mm<=0.||(img.height() as f32)<22.*px_per_mm{return None;}
+    let r=detect_topmost(img)?;
+    if r.width.min(r.height)<20.*px_per_mm{return None;}
+    if img.height() as f32-bottom_edge(&r)<3.*px_per_mm+2.{return None;}
+    let bg=background(img);
+    let band=(px_per_mm*1.5).clamp(4.,12.);
+    if fit_edge(img,&r,bg,1,band).is_none(){return None;}
+    let corners=r.corners();
+    let on_boundary=|side:usize|{
+        let points=match side{0=>[corners[0],corners[1]],2=>[corners[0],corners[3]],_=>[corners[1],corners[2]]};
+        points.iter().all(|&(x,y)|y<=2.||x<=2.||x>=img.width() as f32-2.)
+    };
+    let confirmed=[0,2,3].iter().filter(|&&side|on_boundary(side)||fit_edge(img,&r,bg,side,band).is_some()).count();
+    if confirmed<2{return None;}
+    Some(r)
+}
+
 fn bilinear(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
     let (w,h)=img.dimensions();
     // Coordinates use pixel edges (centres at .5).
@@ -684,6 +724,25 @@ mod tests {
         assert_eq!(regs[0].corners(),outer.corners());
         assert_eq!(regs[1].corners(),neighbor.corners());
         assert_eq!(regs[2].corners(),partial.corners());
+    }
+    #[test]
+    fn topmost_uses_upper_edge_and_left_tiebreaker(){
+        let left=Region::from_rect(10.,10.,110.,210.);
+        let right=Region::from_rect(130.,10.,240.,70.);
+        let lower=Region::from_rect(0.,15.,100.,65.);
+        assert_eq!(topmost(vec![lower,right,left.clone()]).unwrap().corners(),left.corners());
+        let img=RgbImage::from_fn(800,1000,|x,y|
+            if (100..700).contains(&x)&&((20..360).contains(&y)||(500..900).contains(&y)){Rgb([60,100,150])}else{Rgb([248;3])});
+        let r=detect_topmost(&img).unwrap();assert!((r.cy-190.).abs()<4.);
+    }
+    #[test]
+    fn live_candidate_never_treats_the_acquisition_edge_as_photo_bottom(){
+        let make=|height|RgbImage::from_fn(400,height,|x,y|
+            if (40..360).contains(&x)&&(20..220).contains(&y){Rgb([60,100,150])}else{Rgb([248;3])});
+        assert!(live_candidate(&make(160),4.).is_none());
+        assert!(live_candidate(&make(224),4.).is_none());
+        let r=live_candidate(&make(270),4.).expect("completed rectangle");
+        assert!((bottom_edge(&r)-220.).abs()<4.);
     }
     #[test]
     fn large_photo_touching_three_edges_is_recognised() {

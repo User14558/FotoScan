@@ -111,7 +111,7 @@ fn check_cancel(cancel:&AtomicBool)->Result<(),String>{
 }
 pub fn validate_frame(frame:&Frame)->Result<(),String>{
     let (w,h)=frame.image.dimensions();
-    if w as u64*h as u64>MAX_PIXELS{return Err("Dreifachscan: Scanfläche zu groß. Bitte Halbe Höhe oder eine niedrigere Scanauflösung wählen.".into());}
+    if w as u64*h as u64>MAX_PIXELS{return Err("Dreifachscan: Scanfläche zu groß. Bitte das Foto weiter oben auflegen oder eine niedrigere Scanauflösung wählen.".into());}
     if frame.regions.is_empty(){return Err("Dreifachscan: Kein Foto erkannt. Bitte die Fotos mit Abstand vom Rand auflegen.".into());}
     if frame.regions.len()>MAX_PHOTOS{return Err("Dreifachscan unterstützt zunächst höchstens 12 Fotos pro Scan.".into());}
     Ok(())
@@ -228,7 +228,10 @@ pub fn register(reference:&Frame,target:Frame,dpi:u32,previous:Option<&Registere
     validate_frame(reference)?;validate_frame(&target)?;
     let count=reference.regions.len();
     if target.regions.len()!=count{return Err(format!("Dreifachscan: {count} Foto(s) im ersten Scan, {} im neuen Scan. Bitte Positionen und Erkennung prüfen, dann erneut scannen.",target.regions.len()));}
-    if reference.image.dimensions()!=target.image.dimensions(){return Err("Dreifachscan: Scanabmessungen stimmen nicht überein.".into());}
+    // Automatic termination can produce a different number of rows for
+    // each position. The width and the scanner coordinate origin stay
+    // identical, and registration uses the actual height of each image.
+    if reference.image.width()!=target.image.width(){return Err("Dreifachscan: Scanbreiten stimmen nicht überein.".into());}
     let ref_small=small_image(&reference.image);let target_small=small_image(&target.image);
     let low_ref=Level::new(&ref_small,&reference.image);let low_target=Level::new(&target_small,&target.image);
     let high_ref=Level::new(&reference.image,&reference.image);let high_target=Level::new(&target.image,&target.image);
@@ -496,6 +499,17 @@ mod tests{
         let b=registered.matches[1].map.map(0.,0.);
         assert!((a.0-422.).abs()<0.5&&(a.1-240.).abs()<0.5,"{a:?}");
         assert!((b.0-142.).abs()<0.5&&(b.1-167.).abs()<0.5,"{b:?}");
+    }
+    #[test]
+    fn automatically_shortened_scans_may_have_different_heights(){
+        let cancel=AtomicBool::new(false);
+        let first=frame(30,40,(70,65));
+        let next=frame(68,45,(25,20));
+        let shortened=Frame{image:Arc::new(image::imageops::crop_imm(&*next.image,0,0,360,235).to_image()),regions:next.regions};
+        let second=register(&first,shortened,600,None,&cancel,|_|{}).unwrap();
+        let third=frame(45,76,(150,95));
+        let third=register(&first,third,600,Some(&second),&cancel,|_|{}).unwrap();
+        assert_eq!(correct(&first,&second,&third,600,&cancel,|_|{}).unwrap().pixels,9);
     }
     #[test]
     fn fractional_shift_and_rotation_are_refined(){

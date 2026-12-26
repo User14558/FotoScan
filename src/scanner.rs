@@ -471,16 +471,91 @@ impl LivePreview{
     }
 }
 
+const AUTO_MARGIN_MM:f32=10.;
+struct EarlyPhoto{
+    last:Option<crate::photos::Region>,
+    checked_rows:u32,
+}
+impl EarlyPhoto{
+    fn new()->Self{Self{last:None,checked_rows:0}}
+    fn consider(&mut self,live:&LivePreview,dpi:u32)->Option<(u32,crate::photos::Region)>{
+        let header=live.header?;
+        let image=live.image.as_ref()?;
+        let rows=live.next_y;
+        if rows<8||rows<=self.checked_rows+1{return None;}
+        self.checked_rows=rows;
+        let sx=header.width as f32/image.width() as f32;
+        let sy=header.height as f32/image.height() as f32;
+        let px_per_mm=dpi as f32/25.4/sx.max(sy);
+        let acquired=image::imageops::crop_imm(image,0,0,image.width(),rows).to_image();
+        let candidate=crate::photos::live_candidate(&acquired,px_per_mm);
+        let stable=match (&self.last,&candidate){
+            (Some(a),Some(b))=>(a.cx-b.cx).abs()<3.&&(a.cy-b.cy).abs()<3.
+                &&(a.width-b.width).abs()<5.&&(a.height-b.height).abs()<5.
+                &&(a.angle-b.angle).abs()<2_f32.to_radians(),
+            _=>false,
+        };
+        self.last=candidate.clone();
+        let r=candidate?;
+        // A little extra (one preview row) absorbs rounding/downsampling.
+        let raw_end=((crate::photos::bottom_edge(&r)+1.)*sy+AUTO_MARGIN_MM*dpi as f32/25.4).ceil() as u32;
+        if !stable||raw_end>=header.height||raw_end>(rows as f32*sy).floor() as u32{return None;}
+        let expected=crate::photos::Region{cx:r.cx*sx,cy:r.cy*sy,width:r.width*sx,height:r.height*sy,..r};
+        Some((raw_end,expected))
+    }
+}
+pub struct ScanResult{
+    pub image:RgbImage,
+    pub early_expected:Option<crate::photos::Region>,
+}
+fn complete_rows(file:&File,h:PnmHeader)->Result<u32,String>{
+    Ok((file.metadata().map_err(|e|e.to_string())?.len().saturating_sub(h.data_offset)/h.row_bytes as u64).min(h.height as u64) as u32)
+}
+fn read_partial(file:&File,h:PnmHeader,rows:u32)->Result<RgbImage,String>{
+    if rows==0||rows>complete_rows(file,h)?{return Err("Der vorzeitig beendete Scan enthält nicht genügend vollständige Bildzeilen.".into());}
+    let len=(h.width as usize).checked_mul(rows as usize).and_then(|n|n.checked_mul(3)).ok_or("Scanbild zu groß.")?;
+    let mut out=vec![0u8;len];
+    if h.channels==3&&h.sample_bytes==1&&h.max==255{
+        file.read_exact_at(&mut out,h.data_offset).map_err(|e|e.to_string())?;
+    }else{
+        let mut row=vec![0u8;h.row_bytes];
+        for y in 0..rows{
+            file.read_exact_at(&mut row,h.data_offset+y as u64*h.row_bytes as u64).map_err(|e|e.to_string())?;
+            for x in 0..h.width as usize{
+                let sample=|c:usize|{
+                    let i=(x*h.channels+c)*h.sample_bytes;
+                    let raw=if h.sample_bytes==2{u16::from_be_bytes([row[i],row[i+1]]) as u32}else{row[i] as u32};
+                    ((raw.min(h.max)*255+h.max/2)/h.max) as u8
+                };
+                let rgb=if h.channels==1{[sample(0);3]}else{[sample(0),sample(1),sample(2)]};
+                let offset=(y as usize*h.width as usize+x)*3;
+                out[offset..offset+3].copy_from_slice(&rgb);
+            }
+        }
+    }
+    RgbImage::from_raw(h.width,rows,out).ok_or("Teilscan konnte nicht gelesen werden.".into())
+}
+fn allocation_budget(bytes:u64)->Result<Option<u64>,String>{
+    let budget=std::fs::read_to_string("/proc/meminfo").ok().and_then(|s|{
+        s.lines().find(|l|l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()
+    }).map(|kb|kb.saturating_mul(1024)/3);
+    if budget.is_some_and(|b|bytes>b){
+        return Err(format!("Der Scan benötigt zu viel Arbeitsspeicher ({} MiB Rohdaten). Bitte niedrigere Scanauflösung wählen.",bytes/(1024*1024)));
+    }
+    Ok(budget)
+}
 // scanimage writes a lossless PNM to stdout; do not encode to JPEG before cropping.
 pub fn scan(
     device: &str,
     dpi: u32,
     area: ScanArea,
     geometry: Option<Geometry>,
+    auto_end:bool,
+    max_pixels:Option<u64>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(f64),
     mut preview: impl FnMut(RgbImage),
-) -> Result<RgbImage, String> {
+) -> Result<ScanResult, String> {
     // Use the scanner-specific cached geometry. Do not query --help here.
     let area_args=area_arguments(geometry,area)?;
     if cancel.load(Ordering::Acquire){return Err("Scan abgebrochen.".into());}
@@ -498,63 +573,123 @@ pub fn scan(
         .map_err(|e| format!("Scan konnte nicht gestartet werden: {e}"))?;
     let mut last = -1.0;
     let mut live=LivePreview::new();
+    let mut early=EarlyPhoto::new();
+    let mut stop:Option<(u32,crate::photos::Region,Instant)>=None;
     let mut last_preview=Instant::now();
-    let status = wait(&mut child, cancel, Duration::from_secs(20 * 60), || {
-        // scanimage reports progress on stderr using carriage returns.
-        let text = read_text(&mut read_log);
-        if let Some(percent) = text.split('%').rev().nth(1).and_then(|part| {
-            part.split_whitespace().last()?.parse::<f64>().ok()
-        }) {
-            if (0.0..=100.0).contains(&percent) && percent > last {
-                last = percent;
-                progress(percent / 100.0);
+    let started=Instant::now();
+    let status=loop{
+        if cancel.load(Ordering::Acquire)||started.elapsed()>Duration::from_secs(20*60){
+            let _=child.kill();let _=child.wait();
+            return Err(if cancel.load(Ordering::Acquire){"Scan abgebrochen.".into()}else{"Zeitlimit für Scanner überschritten.".into()});
+        }
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{break status;}
+        if let Some((_,_,when))=stop.as_ref(){
+            // Ask scanimage/SANE to cancel cleanly first; a broken driver
+            // must not keep the application waiting forever.
+            if when.elapsed()>Duration::from_secs(8){
+                let _=child.kill();
+                break child.wait().map_err(|e|e.to_string())?;
+            }
+        }else{
+            let text=read_text(&mut read_log);
+            if let Some(percent)=text.split('%').rev().nth(1).and_then(|part|part.split_whitespace().last()?.parse::<f64>().ok()){
+                if (0.0..=100.0).contains(&percent)&&percent>last{last=percent;progress(percent/100.);}
+            }
+            if last_preview.elapsed()>=Duration::from_millis(250){
+                last_preview=Instant::now();
+                if let Some((frame,fraction))=live.poll(data.as_file()){
+                    preview(frame);
+                    if fraction*100.>last{last=fraction*100.;progress(fraction);}
+                    if auto_end{
+                        if let Some((rows,region))=early.consider(&live,dpi){
+                            let header=live.header.unwrap();
+                            let enough=complete_rows(data.as_file(),header).is_ok_and(|n|n>=rows);
+                            if enough&&max_pixels.is_none_or(|cap|rows as u64*header.width as u64<=cap){
+                                stop=Some((rows,region,Instant::now()));
+                                // Only this child PID is signalled; the user's
+                                // cancellation flag is deliberately unchanged.
+                                unsafe{libc::kill(child.id() as libc::pid_t,libc::SIGINT);}
+                            }
+                        }
+                    }
+                }
+                if stop.is_none(){
+                    if let (Some(cap),Some(h))=(max_pixels,live.header){
+                        if complete_rows(data.as_file(),h).is_ok_and(|n|n as u64*h.width as u64>cap){
+                            let _=child.kill();let _=child.wait();
+                            return Err("Dreifachscan: 160 Mio. Pixel erreicht, bevor das Foto sicher erfasst wurde. Foto weiter oben auflegen oder niedrigere Auflösung wählen.".into());
+                        }
+                    }
+                }
             }
         }
-        // Throttle copying preview frames. Read only newly available
-        // downsampled rows; never compete with full-resolution decoding.
-        if last_preview.elapsed()>=Duration::from_millis(250){
-            last_preview=Instant::now();
-            if let Some((frame,fraction))=live.poll(data.as_file()){
-                preview(frame);
-                if fraction*100.>last{last=fraction*100.;progress(fraction);}
-            }
-        }
-    })?;
-    if !status.success() {
-        return Err(format!("Scan fehlgeschlagen: {}. Falls sich Scanner-Eigenschaften geändert haben, bitte Scanner suchen.", read_text(&mut read_log).trim()));
+        thread::sleep(Duration::from_millis(50));
+    };
+    if cancel.load(Ordering::Acquire){return Err("Scan abgebrochen.".into());}
+    if let Some((rows,expected,_))=stop{
+        let h=live.header.ok_or("Teilscan: PNM-Kopf fehlt.")?;
+        allocation_budget(rows as u64*h.width as u64*3)?;
+        let image=read_partial(data.as_file(),h,rows)?;
+        progress(1.);
+        return Ok(ScanResult{image,early_expected:Some(expected)});
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err("Scan abgebrochen.".into());
+    if !status.success(){
+        return Err(format!("Scan fehlgeschlagen: {}. Falls sich Scanner-Eigenschaften geändert haben, bitte Scanner suchen.",read_text(&mut read_log).trim()));
     }
-    // Publish the last lines even if the scanner finished between polls.
     if let Some((frame,_))=live.poll(data.as_file()){preview(frame);}
-    // Large high-DPI PNM scans can exceed image's default 512 MiB limit.
-    // Raise it only when Linux reports enough available RAM for decoding,
-    // the original image, and subsequent processing.
     let bytes=data.as_file().metadata().map_err(|e|e.to_string())?.len();
-    let mut limits=image::Limits::default();
-    if let Some(available)=std::fs::read_to_string("/proc/meminfo").ok().and_then(|s|{
-        s.lines().find(|l|l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()
-    }).map(|kb|kb.saturating_mul(1024)){
-        let budget=available/3;
-        if bytes>budget{
-            return Err(format!("Der Scan benötigt zu viel Arbeitsspeicher ({} MiB Rohdaten). Bitte niedrigere Scanauflösung wählen.",bytes/(1024*1024)));
-        }
-        limits.max_alloc=Some(budget.max(limits.max_alloc.unwrap_or(0)));
+    if let (Some(cap),Some(h))=(max_pixels,live.header){
+        if h.width as u64*h.height as u64>cap{return Err("Dreifachscan: Scanbild zu groß. Bitte niedrigere Scanauflösung wählen.".into());}
     }
+    let mut limits=image::Limits::default();
+    if let Some(budget)=allocation_budget(bytes)?{limits.max_alloc=Some(budget.max(limits.max_alloc.unwrap_or(0)));}
     let mut reader=image::ImageReader::with_format(
-        std::io::BufReader::new(File::open(data.path()).map_err(|e| e.to_string())?),
-        image::ImageFormat::Pnm,
-    );
+        std::io::BufReader::new(File::open(data.path()).map_err(|e|e.to_string())?),image::ImageFormat::Pnm);
     reader.limits(limits);
-    reader.decode()
-    .map(|img| img.into_rgb8())
-    .map_err(|e| format!("Scanbild konnte nicht gelesen werden: {e}"))
+    let image=reader.decode().map(|img|img.into_rgb8()).map_err(|e|format!("Scanbild konnte nicht gelesen werden: {e}"))?;
+    if max_pixels.is_some_and(|cap|image.width() as u64*image.height() as u64>cap){
+        return Err("Dreifachscan: Scanbild zu groß. Bitte niedrigere Scanauflösung wählen.".into());
+    }
+    Ok(ScanResult{image,early_expected:None})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_pnm_uses_only_complete_rows_without_original_full_height(){
+        use std::io::Write;
+        let mut f=tempfile::tempfile().unwrap();
+        let head=b"P6\n2 5\n255\n";f.write_all(head).unwrap();
+        f.write_all(&[1,2,3,4,5,6,7,8,9,10,11,12,13]).unwrap();
+        let h=pnm_header(head).unwrap();
+        assert_eq!(complete_rows(&f,h).unwrap(),2);
+        let result=read_partial(&f,h,2).unwrap();
+        assert_eq!(result.dimensions(),(2,2));
+        assert_eq!(result.get_pixel(1,1).0,[10,11,12]);
+        assert!(read_partial(&f,h,3).is_err());
+    }
+    #[test]
+    fn automatic_stop_waits_for_ten_mm_and_stable_candidate(){
+        use std::io::Write;
+        let mut f=tempfile::tempfile().unwrap();
+        f.write_all(b"P6\n400 400\n255\n").unwrap();
+        let mut live=LivePreview::new();let mut early=EarlyPhoto::new();
+        let write_rows=|f:&mut File,from:u32,to:u32|{
+            for y in from..to{for x in 0..400{
+                let c=if (40..360).contains(&x)&&(20..220).contains(&y){[60,100,150]}else{[248;3]};
+                f.write_all(&c).unwrap();
+            }}
+        };
+        write_rows(&mut f,0,240);live.poll(&f).unwrap();
+        assert!(early.consider(&live,100).is_none());
+        write_rows(&mut f,240,250);live.poll(&f).unwrap();
+        assert!(early.consider(&live,100).is_none());
+        write_rows(&mut f,250,270);live.poll(&f).unwrap();
+        let (end,_)=early.consider(&live,100).expect("photo complete with 10 mm margin");
+        assert!((258..=264).contains(&end),"{end}");
+        assert_eq!(read_partial(&f,live.header.unwrap(),end).unwrap().height(),end);
+    }
     #[test]
     fn progressive_pnm_handles_incomplete_header_and_rows(){
         use std::io::Write;
@@ -666,12 +801,12 @@ mod tests {
             geometry_at_dpi("test:0",dpi,&cancel).unwrap()
         }else{caps.geometry};
         let mut live_frames=0;
-        let full=scan("test:0",dpi,ScanArea::Full,geometry,&cancel,|_|{},|frame|{
+        let full=scan("test:0",dpi,ScanArea::Full,geometry,false,None,&cancel,|_|{},|frame|{
             assert!(frame.width().max(frame.height())<=LIVE_MAX_SIDE);
             live_frames+=1;
-        }).unwrap();
+        }).unwrap().image;
         assert!(live_frames>0,"SANE test scanner must publish a PNM preview");
-        let half=scan("test:0",dpi,ScanArea::Half,geometry,&cancel,|_|{},|_|{}).unwrap();
+        let half=scan("test:0",dpi,ScanArea::Half,geometry,false,None,&cancel,|_|{},|_|{}).unwrap().image;
         assert_eq!(full.width(),half.width());
         assert!(full.height().abs_diff(half.height()*2)<=2);
     }

@@ -25,7 +25,6 @@ enum Message {
     DustFirst(dust::Frame,u32,scanner::ScanInfo),
     DustSecond(dust::Registered),
     DustFinished(dust::Outcome),
-    Regions(Vec<Region>),
     Status(String),
     Progress(f64),
     Done(String),
@@ -62,27 +61,8 @@ struct View {
     image: Option<Arc<RgbImage>>,
     preview: Option<cairo::ImageSurface>,
     regions: Vec<Region>,
-    selected: Option<usize>,
     dpi: Option<u32>,
     scan_info: Option<scanner::ScanInfo>,
-    drag: Option<(f32,f32,f32,f32)>,
-}
-impl View {
-    fn fit(&self, width:i32, height:i32)->Option<(f64,f64,f64)> {
-        let img=self.image.as_ref()?;
-        let scale=((width.max(1) as f64-16.).max(1.)/img.width() as f64)
-            .min((height.max(1) as f64-16.).max(1.)/img.height() as f64);
-        Some((scale,(width as f64-scale*img.width() as f64)/2.,
-            (height as f64-scale*img.height() as f64)/2.))
-    }
-    fn to_image(&self,width:i32,height:i32,x:f64,y:f64,clamp:bool)->Option<(f32,f32)> {
-        let (s,ox,oy)=self.fit(width,height)?;
-        let img=self.image.as_ref()?;
-        let (x,y)=(((x-ox)/s) as f32,((y-oy)/s) as f32);
-        let (w,h)=(img.width() as f32,img.height() as f32);
-        if !clamp && (x<0.||y<0.||x>w||y>h) {return None;}
-        Some((x.clamp(0.,w),y.clamp(0.,h)))
-    }
 }
 fn preview_surface(img:&RgbImage)->Result<cairo::ImageSurface,String> {
     let factor=(1800.0/img.width().max(img.height()) as f64).min(1.0);
@@ -107,32 +87,41 @@ fn surface_from_rgb(img:&RgbImage)->Result<cairo::ImageSurface,String>{
     Ok(surface)
 }
 
+// Paint the actual output crop in screen coordinates. The preview is
+// the only downsampled surface; export always samples the unmodified
+// full-resolution scan once. The transform matches crop_scaled/rotate90.
+fn draw_photo(cr:&cairo::Context,w:i32,h:i32,surface:&cairo::ImageSurface,source:(u32,u32),r:&Region){
+    let (rw,rh)=(r.width.max(1.) as f64,r.height.max(1.) as f64);
+    let (ow,oh)=if r.turns%2==0{(rw,rh)}else{(rh,rw)};
+    let scale=((w.max(1) as f64-16.).max(1.)/ow).min((h.max(1) as f64-16.).max(1.)/oh);
+    let _=cr.save();
+    cr.translate(w as f64/2.,h as f64/2.);cr.scale(scale,scale);
+    cr.rotate((r.turns%4) as f64*std::f64::consts::FRAC_PI_2);
+    cr.rectangle(-rw/2.,-rh/2.,rw,rh);cr.clip();
+    cr.set_source_rgb(1.,1.,1.);let _=cr.paint();
+    cr.rotate(-(r.angle as f64));cr.translate(-(r.cx as f64),-(r.cy as f64));
+    cr.scale(source.0 as f64/surface.width() as f64,source.1 as f64/surface.height() as f64);
+    let _=cr.set_source_surface(surface,0.,0.);let _=cr.paint();
+    let _=cr.restore();
+}
+
 struct Ui {
     window:gtk::ApplicationWindow,
     canvas:gtk::DrawingArea,
     device:gtk::ComboBoxText,
     refresh:gtk::Button,
     resolution:gtk::ComboBoxText,
-    scan_area:gtk::ComboBoxText,
     scan_geometry:Cell<Option<scanner::Geometry>>,
     geometry_ready:Cell<bool>,
     scanner_cache:RefCell<ScannerCache>,
-    preferred_scan_area:Cell<scanner::ScanArea>,
-    changing_scan_area:Cell<bool>,
     scan:gtk::Button,
     scan_mode:gtk::ComboBoxText,
     compare:gtk::ToggleButton,
     compare_detail:gtk::Button,
     dust_series:RefCell<Option<DustSeries>>,
     comparison:RefCell<Option<Comparison>>,
-    open:gtk::Button,
     cancel_button:gtk::Button,
-    detect:gtk::Button,
-    whole:gtk::Button,
-    delete:gtk::Button,
-    clear:gtk::Button,
-    rotate_left:gtk::Button,
-    rotate_right:gtk::Button,
+    rotation:gtk::ComboBoxText,
     angle:gtk::SpinButton,
     trim_label:gtk::Label,
     trim:gtk::SpinButton,
@@ -154,6 +143,7 @@ struct Ui {
     live_frame:Arc<Mutex<Option<RgbImage>>>,
     live_surface:RefCell<Option<cairo::ImageSurface>>,
     changing_angle:Cell<bool>,
+    changing_rotation:Cell<bool>,
     trim_in_pixels:Cell<bool>,
     saved_margin_mm:Cell<f64>,
     saved_margin_px:Cell<f64>,
@@ -266,14 +256,10 @@ impl Ui {
         refresh.set_tooltip_text(Some("Scannerliste neu suchen und gespeicherte Scanner-Eigenschaften aktualisieren"));
         let resolution=gtk::ComboBoxText::new();
         resolution.set_tooltip_text(Some("Vom gewählten Scanner gemeldete Farbscan-Auflösungen. Sehr hohe Auflösungen benötigen viel Arbeitsspeicher, Speicherplatz und Zeit."));
-        let scan_area=combo(&[("full","Voll")],"full");
-        let preferred_scan_area=scanner::ScanArea::from_id(&cfg.scan_area);
         let scan=button("Scannen");scan.add_css_class("suggested-action");
-        let open=button("Bild öffnen");
         let cancel_button=button("Abbrechen");
         top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&label("Scanauflösung"));top.append(&resolution);
-        top.append(&label("Scanbereich"));top.append(&scan_area);
-        top.append(&scan);top.append(&open);top.append(&cancel_button);root.append(&top);
+        top.append(&scan);top.append(&cancel_button);root.append(&top);
 
         let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_vexpand(true);paned.set_wide_handle(true);
@@ -281,7 +267,7 @@ impl Ui {
         let canvas=gtk::DrawingArea::new();canvas.set_hexpand(true);canvas.set_vexpand(true);
         canvas.set_content_width(480);canvas.set_content_height(360);
         left.append(&canvas);
-        let caption=label("Bereich aufziehen zum Hinzufügen · Anklicken zum Auswählen");
+        let caption=label("Das oberste Foto wird automatisch erkannt.");
         caption.add_css_class("dim-label");caption.set_wrap(true);caption.set_hexpand(true);
         let compare=gtk::ToggleButton::with_label("Original anzeigen");
         compare.set_tooltip_text(Some("Vergleicht die Vorschau mit dem unbereinigten ersten Scan. Gespeichert wird immer das korrigierte Bild."));
@@ -295,27 +281,17 @@ impl Ui {
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
         let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
-        scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans derselben Fotos bei jeweils veränderten Positionen. Hoher Speicherbedarf; 1200 dpi empfohlen."));
+        scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
         row(&sidebar,"Scanmodus",&scan_mode);
-        let count=label("Keine Fotos erkannt");count.add_css_class("title-3");sidebar.append(&count);
-        let detect=button("Fotos erkennen");detect.set_tooltip_text(Some("Fotos automatisch erkennen"));
-        let whole=button("Gesamter Scan");whole.set_tooltip_text(Some("Gesamten Scan als Foto übernehmen"));
-        let recognition=gtk::Box::new(gtk::Orientation::Horizontal,5);
-        detect.set_hexpand(true);whole.set_hexpand(true);
-        recognition.append(&detect);recognition.append(&whole);sidebar.append(&recognition);
-        let controls=gtk::Box::new(gtk::Orientation::Horizontal,5);
-        let delete=button("Auswahl löschen");let clear=button("Alle löschen");
-        delete.set_hexpand(true);clear.set_hexpand(true);
-        controls.append(&delete);controls.append(&clear);sidebar.append(&controls);
+        let count=label("Kein Foto erkannt");count.add_css_class("title-3");sidebar.append(&count);
         let angle=gtk::SpinButton::with_range(-90.,90.,0.01);angle.set_digits(2);
         angle.set_width_chars(6);angle.set_max_width_chars(6);style_spin_buttons(&angle);
-        angle.set_tooltip_text(Some("Neigung des ausgewählten Bereichs in Grad"));
+        angle.set_tooltip_text(Some("Neigung des erkannten Fotos in Grad"));
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
-        let rotate_left=button("↶");let rotate_right=button("↷");
-        rotate_left.set_tooltip_text(Some("90° gegen den Uhrzeigersinn drehen"));
-        rotate_right.set_tooltip_text(Some("90° im Uhrzeigersinn drehen"));
+        let rotation=combo(&[("0","0°"),("1","90°"),("2","180°"),("3","270°")],"0");
+        rotation.set_tooltip_text(Some("Absolute Drehung des Fotos im Uhrzeigersinn"));
         turns.append(&label("Neigung"));turns.append(&angle);
-        turns.append(&label("Drehung"));turns.append(&rotate_left);turns.append(&rotate_right);sidebar.append(&turns);
+        turns.append(&label("Drehung"));turns.append(&rotation);sidebar.append(&turns);
         let trim_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
         let trim_label=label("Zusätzlicher Rand (mm)");trim_label.set_width_chars(17);
         let trim=gtk::SpinButton::with_range(0.,photos::MAX_EXTRA_MARGIN_MM,0.1);
@@ -345,7 +321,7 @@ impl Ui {
         date.set_text(&saved_date);date.set_width_chars(10);
         date.set_tooltip_text(Some(DATE_HELP));
         row(&sidebar,"Aufnahmedatum",&date);
-        let export_button=button("Fotos speichern");export_button.add_css_class("suggested-action");
+        let export_button=button("Foto speichern");export_button.add_css_class("suggested-action");
         margin(&export_button,6);
         // Keep the save button outside the scrollable settings.
         let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
@@ -359,10 +335,10 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan_area,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),preferred_scan_area:Cell::new(preferred_scan_area),changing_scan_area:Cell::new(false),scan,scan_mode,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),open,cancel_button,detect,whole,delete,clear,
-            rotate_left,rotate_right,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
+            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
+            rotation,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
-            changing_angle:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            changing_angle:Cell::new(false),changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
@@ -381,30 +357,12 @@ impl Ui {
         }
         self.changing_scan_resolution.set(false);
     }
-    fn selected_scan_area(&self)->scanner::ScanArea{
-        self.scan_area.active_id().as_deref().map(scanner::ScanArea::from_id).unwrap_or_default()
-    }
-    fn update_scan_area_tooltip(&self){
-        let text=if let Some(g)=self.scan_geometry.get(){
-            format!("Voll: gesamte Fläche. Halbe Höhe: volle Breite, obere Hälfte der Scanfläche.\nGewählt: {}. Maximale Fläche: {}.",
-                g.description(self.selected_scan_area()),g.description(scanner::ScanArea::Full))
-        }else{"Der Scanner meldet keinen einstellbaren Scanbereich. Es wird seine Standardfläche verwendet.".into()};
-        self.scan_area.set_tooltip_text(Some(&text));
-    }
     fn apply_scan_geometry(&self,geometry:Option<scanner::Geometry>){
         self.scan_geometry.set(geometry);
         self.geometry_ready.set(true);
-        self.changing_scan_area.set(true);
-        self.scan_area.remove_all();
-        self.scan_area.append(Some("full"),"Voll");
-        if geometry.is_some(){
-            self.scan_area.append(Some("half"),"Halbe Höhe");
-        }
-        if !self.scan_area.set_active_id(Some(self.preferred_scan_area.get().id())){
-            self.scan_area.set_active(Some(0));
-        }
-        self.changing_scan_area.set(false);
-        self.update_scan_area_tooltip();
+        let tooltip=geometry.map(|g|format!("Maximale Scanfläche: {}. Automatisches Ende nach vollständigem Foto und 10 mm Sicherheitsabstand.",g.description(scanner::ScanArea::Full)))
+            .unwrap_or_else(||"Die Standardfläche des Scanners wird verwendet. Automatisches Ende bei sicher erkannter Fotogrenze.".into());
+        self.scan.set_tooltip_text(Some(&tooltip));
     }
     fn selected_device(&self)->Option<scanner::Device>{
         let id=self.device.active_id()?;
@@ -480,7 +438,7 @@ impl Ui {
     fn settings(&self)->Settings {
         let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
-            dpi:self.preferred_scan_dpi.get(),scan_area:self.preferred_scan_area.get().id().into(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
+            dpi:self.preferred_scan_dpi.get(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
             prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),additional_margin_mm:trim_mm,additional_margin_px:trim_px}
     }
     fn save_settings(&self) {
@@ -541,12 +499,6 @@ impl Ui {
             self.trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         }
     }
-    fn region_at(&self,v:&View,x:f32,y:f32)->Option<usize>{
-        let img=v.image.as_ref()?;
-        let trim=self.trim_for_dpi(v.dpi);
-        v.regions.iter().rposition(|r|r.with_trim(trim,img.width(),img.height()).contains(x,y))
-            .or_else(||v.regions.iter().rposition(|r|r.contains(x,y)))
-    }
     fn normalize_date(&self)->Result<Option<chrono::NaiveDate>,String> {
         match export::parse_date(self.date.text().as_str()) {
             Ok(date)=>{
@@ -570,19 +522,15 @@ impl Ui {
         let busy=self.busy.get();
         let pending=self.dust_series.borrow().is_some();
         let editable=!busy&&!pending;
-        let (img,n,selected)={
-            let view=self.view.borrow();
-            (view.image.is_some(),view.regions.len(),view.selected.and_then(|i|view.regions.get(i).cloned()))
-        };
+        let selected=self.view.borrow().regions.first().cloned();
+        let n=if selected.is_some(){1}else{0};
         self.refresh.set_sensitive(editable);self.device.set_sensitive(editable);self.resolution.set_sensitive(editable&&self.scan_dpi().is_some());
-        self.scan_area.set_sensitive(editable&&self.scan_dpi().is_some()&&self.scan_geometry.get().is_some());
-        self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some()&&self.geometry_ready.get());self.open.set_sensitive(editable);
+        self.scan.set_sensitive(!busy&&self.device.active_id().is_some()&&self.scan_dpi().is_some()&&self.geometry_ready.get());
         self.scan_mode.set_sensitive(editable);self.cancel_button.set_sensitive(busy||pending);
         let step=self.dust_series.borrow().as_ref().map(|series|if series.second.is_some(){"Scan 3/3"}else{"Scan 2/3"});
         self.scan.set_label(step.unwrap_or(if self.scan_mode.active_id().as_deref()==Some("triple"){"Scan 1/3"}else{"Scannen"}));
-        self.detect.set_sensitive(editable&&img);self.whole.set_sensitive(editable&&img);self.clear.set_sensitive(editable&&n>0);
-        self.delete.set_sensitive(editable&&selected.is_some());self.rotate_left.set_sensitive(editable&&selected.is_some());
-        self.rotate_right.set_sensitive(editable&&selected.is_some());self.angle.set_sensitive(editable&&selected.is_some());
+        self.rotation.set_sensitive(editable&&selected.is_some());
+        self.angle.set_sensitive(editable&&selected.is_some());
         self.compare.set_visible(self.comparison.borrow().is_some());
         self.compare.set_sensitive(editable);
         self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|!c.details.is_empty()));
@@ -594,10 +542,13 @@ impl Ui {
         self.refresh_trim_unit();self.trim.set_sensitive(!busy);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
-        self.count.set_text(&format!("{n} Fotobereich{}", if n==1{""}else{"e"}));
+        self.count.set_text(if n==1{"Foto erkannt"}else{"Kein Foto erkannt"});
         self.changing_angle.set(true);
         self.angle.set_value(selected.as_ref().map(|r|r.angle.to_degrees() as f64).unwrap_or(0.));
         self.changing_angle.set(false);
+        self.changing_rotation.set(true);
+        self.rotation.set_active_id(Some(&selected.as_ref().map(|r|r.turns%4).unwrap_or(0).to_string()));
+        self.changing_rotation.set(false);
         self.canvas.queue_draw();
     }
     fn begin(&self,text:&str) {
@@ -633,7 +584,7 @@ impl Ui {
         }
     }
     fn wait_for_dust_scan(&self,step:usize){
-        self.end(&format!("Scan {}/3 abgeschlossen. Jedes Foto um etwa 5–10 mm verschieben (alles innerhalb der Scanfläche). Dann Scan {}/3 starten.",step-1,step),true);
+        self.end(&format!("Scan {}/3 abgeschlossen. Das Foto um etwa 5–10 mm verschieben (vollständig innerhalb der Scanfläche). Dann Scan {}/3 starten.",step-1,step),true);
         self.progress.set_fraction((step-1) as f64/3.);
         self.progress.set_text(Some(&format!("{}/3 Scans",step-1)));
     }
@@ -727,12 +678,8 @@ impl Ui {
         let Some(dpi)=self.scan_dpi()else{return;};
         if !self.geometry_ready.get(){return;}
         let geometry=self.scan_geometry.get();
-        let area=self.selected_scan_area();
         let series=self.dust_series.borrow().clone();
         let triple=series.is_some()||self.scan_mode.active_id().as_deref()==Some("triple");
-        if triple && geometry.is_some_and(|g|g.estimated_pixels(area,dpi)>dust::MAX_PIXELS){
-            self.status.set_text("Dreifachscan: Scanfläche zu groß. Bitte Halbe Höhe oder eine niedrigere Scanauflösung wählen (bis 160 Mio. Pixel je Scan).");return;
-        }
         let step=series.as_ref().map_or(1,|s|if s.second.is_some(){3}else{2});
         self.saved_device.replace(id.clone());self.save_settings();
         self.scanning.set(true);
@@ -742,19 +689,40 @@ impl Ui {
         let (tx,cancel,live_frame)=(self.tx.clone(),self.cancel.clone(),self.live_frame.clone());
         std::thread::spawn(move|| {
             let digitized=chrono::Local::now().naive_local();
-            let m=match scanner::scan(&id,dpi,area,geometry,&cancel,|p| {let _=tx.send(Message::Progress(p*0.9));},|frame|{
-                // A single shared slot bounds memory even if GTK is busy.
-                if let Ok(mut slot)=live_frame.lock(){*slot=Some(frame);}
-            }) {
-                Ok(img)=>{
-                    let _=tx.send(Message::Status("Fotos werden erkannt …".into()));
-                    let regions=photos::detect(&img);
+            let cap=if triple{Some(dust::MAX_PIXELS)}else{None};
+            let run_scan=|auto_end|scanner::scan(&id,dpi,scanner::ScanArea::Full,geometry,auto_end,cap,&cancel,
+                |p|{let _=tx.send(Message::Progress(p*0.9));},
+                |frame|{if let Ok(mut slot)=live_frame.lock(){*slot=Some(frame);}});
+            let result=run_scan(true).and_then(|scan|{
+                let _=tx.send(Message::Status("Foto wird erkannt …".into()));
+                let region=photos::detect_topmost(&scan.image);
+                // Recheck the low-resolution early-stop decision at the
+                // original resolution; do not save a doubtful partial photo.
+                if let Some(expected)=scan.early_expected.as_ref(){
+                    let tolerance=(3.*dpi as f32/25.4).max(4.);
+                    let verified=region.as_ref().is_some_and(|r|{
+                        (r.cx-expected.cx).abs()<=tolerance&&(r.cy-expected.cy).abs()<=tolerance
+                            &&(r.width-expected.width).abs()<=tolerance.max(expected.width*0.03)
+                            &&(r.height-expected.height).abs()<=tolerance.max(expected.height*0.03)
+                            &&(scan.image.height() as f32-photos::bottom_edge(r))>=5.*dpi as f32/25.4
+                    });
+                    if !verified{
+                        let _=tx.send(Message::Status("Frühes Scanende nicht sicher bestätigt – vollständiger Scan wird wiederholt …".into()));
+                        let full=run_scan(false)?;
+                        let r=photos::detect_topmost(&full.image);
+                        return Ok((full.image,r.into_iter().collect::<Vec<_>>()));
+                    }
+                }
+                Ok((scan.image,region.into_iter().collect::<Vec<_>>()))
+            });
+            let m=match result{
+                Ok((img,regions))=>{
                     if cancel.load(Ordering::Acquire) {Message::Error("Scanverarbeitung abgebrochen.".into())}
                     else if triple {
                         let frame=dust::Frame{image:Arc::new(img),regions};
                         if let Err(e)=dust::validate_frame(&frame){Message::Error(e)}
                         else if let Some(series)=series {
-                            let _=tx.send(Message::Status("Fotos werden zugeordnet und ausgerichtet …".into()));
+                            let _=tx.send(Message::Status("Foto wird zugeordnet und ausgerichtet …".into()));
                             match dust::register(&series.reference,frame,dpi,series.second.as_ref(),&cancel,|p|{
                                 let _=tx.send(Message::Progress(0.9+p*if step==3{0.04}else{0.1}));
                             }){
@@ -778,52 +746,17 @@ impl Ui {
             let _=tx.send(m);
         });
     }
-    fn load(self:&Rc<Self>,path:PathBuf) {
-        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
-        self.begin("Bild wird geladen …");
-        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
-        std::thread::spawn(move|| {
-            let m=match image::open(&path) {
-                Ok(img)=>{
-                    let img=img.into_rgb8();let regions=photos::detect(&img);
-                    if cancel.load(Ordering::Acquire){Message::Error("Bildladen abgebrochen.".into())}
-                    else{Message::Loaded(Arc::new(img),regions,None,None)}
-                }
-                Err(e)=>Message::Error(format!("Bild konnte nicht geöffnet werden: {e}")),
-            };
-            let _=tx.send(m);
-        });
-    }
-    fn open_dialog(self:&Rc<Self>,folder:bool) {
+    fn folder_dialog(self:&Rc<Self>){
         if self.busy.get(){return;}
-        let dialog=gtk::FileChooserNative::new(
-            Some(if folder{"Zielordner auswählen"}else{"Scanbild öffnen"}),
-            Some(&self.window),if folder{gtk::FileChooserAction::SelectFolder}else{gtk::FileChooserAction::Open},
-            Some("Auswählen"),Some("Abbrechen"));
-        if folder && !self.folder.text().is_empty() {
-            let _=dialog.set_current_folder(Some(&gtk::gio::File::for_path(self.folder.text().as_str())));
-        }
+        let dialog=gtk::FileChooserNative::new(Some("Zielordner auswählen"),Some(&self.window),gtk::FileChooserAction::SelectFolder,Some("Auswählen"),Some("Abbrechen"));
+        if !self.folder.text().is_empty(){let _=dialog.set_current_folder(Some(&gtk::gio::File::for_path(self.folder.text().as_str())));}
         let ui=Rc::clone(self);
-        dialog.connect_response(move |d,r|{
-            if r==gtk::ResponseType::Accept {
-                if let Some(p)=d.file().and_then(|f|f.path()) {
-                    if folder {ui.folder.set_text(&p.to_string_lossy());ui.save_settings();}
-                    else{ui.load(p);}
-                }
+        dialog.connect_response(move|d,r|{
+            if r==gtk::ResponseType::Accept{
+                if let Some(p)=d.file().and_then(|f|f.path()){ui.folder.set_text(&p.to_string_lossy());ui.save_settings();}
             }
             d.destroy();
         });dialog.show();
-    }
-    fn redetect(self:&Rc<Self>) {
-        if self.busy.get()||self.dust_series.borrow().is_some(){return;}
-        let Some(img)=self.view.borrow().image.clone()else{return;};
-        self.begin("Fotos werden erkannt …");
-        let (tx,cancel)=(self.tx.clone(),self.cancel.clone());
-        std::thread::spawn(move|| {
-            let regs=photos::detect(&img);
-            let m=if cancel.load(Ordering::Acquire){Message::Error("Erkennung abgebrochen.".into())}else{Message::Regions(regs)};
-            let _=tx.send(m);
-        });
     }
     fn export(self:&Rc<Self>) {
         if self.busy.get()||self.dust_series.borrow().is_some(){return;}
@@ -831,13 +764,14 @@ impl Ui {
             let v=self.view.borrow();(v.image.clone(),v.regions.clone(),v.dpi,v.scan_info.clone())
         };
         let Some(img)=img else{return;};
+        if regions.len()!=1{return;}
         self.trim.update();
         let format=self.format();
         let date=match self.normalize_date(){Ok(d)=>d,Err(_)=>return};
         let options=export::Options {folder:PathBuf::from(self.folder.text().trim()),prefix:self.prefix.text().trim().to_string(),
             format,quality:self.quality(),date,dpi,scan_info,output_dpi:self.output_dpi(),trim_px:self.trim_for_dpi(dpi)};
         if let Err(e)=export::validate(&options){self.status.set_text(&e);return;}
-        self.save_settings();self.begin("Fotos werden gespeichert …");
+        self.save_settings();self.begin("Foto wird gespeichert …");
         let (tx,cancel)=(self.tx.clone(),self.cancel.clone());let total=regions.len();
         std::thread::spawn(move|| {
             let res=export::export(&img,&regions,&options,&cancel,|i,p| {
@@ -911,8 +845,9 @@ impl Ui {
                     Ok(surface)=>{
                         self.clear_comparison();
                         let n=regions.len();let (w,h)=img.dimensions();
-                        *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,selected:if n>0{Some(0)}else{None},dpi,scan_info,drag:None};
-                        self.end(&format!("{w} × {h} Pixel – {n} Fotos erkannt. Zuschnitt kontrollieren."),true);
+                        *self.view.borrow_mut()=View {image:Some(img),preview:Some(surface),regions,dpi,scan_info};
+                        if n==1{self.end(&format!("{w} × {h} Scanpixel – Foto erkannt. Zuschnitt kontrollieren."),true);}
+                        else{self.end("Kein Foto erkannt. Bitte das Foto neu auflegen und erneut scannen.",false);}
                     }
                     Err(e)=>self.end(&e,false),
                 }
@@ -922,8 +857,7 @@ impl Ui {
                     Err(e)=>self.end(&e,false),
                     Ok(surface)=>{
                         self.clear_comparison();
-                        let selected=if frame.regions.is_empty(){None}else{Some(0)};
-                        *self.view.borrow_mut()=View{image:Some(frame.image.clone()),preview:Some(surface),regions:frame.regions.clone(),selected,dpi:Some(dpi),scan_info:Some(info.clone()),drag:None};
+                        *self.view.borrow_mut()=View{image:Some(frame.image.clone()),preview:Some(surface),regions:frame.regions.clone(),dpi:Some(dpi),scan_info:Some(info.clone())};
                         self.dust_series.replace(Some(DustSeries{reference:frame,second:None,dpi,info}));
                         self.wait_for_dust_scan(2);
                     }
@@ -943,18 +877,12 @@ impl Ui {
                             let original=self.view.borrow_mut().preview.take();
                             self.comparison.replace(original.map(|original|Comparison{original,details:Rc::new(outcome.details),position:Rc::new(Cell::new(0))}));
                             self.compare.set_active(false);
-                            let n=series.reference.regions.len();
-                            *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,selected:if n>0{Some(0)}else{None},dpi:Some(series.dpi),scan_info:Some(series.info),drag:None};
+                            *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,dpi:Some(series.dpi),scan_info:Some(series.info)};
                             self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Vorher/Nachher prüfen.",outcome.spots,outcome.pixels),true);
                         }else{self.end("Dreifachscan: Referenz fehlt.",false);}
                     }
                 }
             },
-            Message::Regions(regions)=>{
-                let n=regions.len();
-                {let mut v=self.view.borrow_mut();v.regions=regions;v.selected=if n>0{Some(0)}else{None};}
-                self.end(&format!("{n} Fotos erkannt. Zuschnitt kontrollieren."),true);
-            }
             Message::Status(s)=>self.status.set_text(&s),
             Message::Progress(p)=>{self.progress.set_fraction(p.clamp(0.,1.));self.progress.set_text(Some(&format!("{:.0} %",p*100.)));},
             Message::Done(s)=>self.end(&s,true),
@@ -963,7 +891,7 @@ impl Ui {
     }
     fn selected_action(&self,action:impl FnOnce(&mut Region)) {
         if self.busy.get()||self.dust_series.borrow().is_some(){return;}
-        {let mut v=self.view.borrow_mut();if let Some(i)=v.selected {if let Some(r)=v.regions.get_mut(i){action(r);}}}
+        {let mut v=self.view.borrow_mut();if let Some(r)=v.regions.first_mut(){action(r);}}
         self.controls();
     }
     fn update_live_preview(&self){
@@ -997,34 +925,12 @@ impl Ui {
         let v=self.view.borrow();
         let compare=self.comparison.borrow();
         let surface=if self.compare.is_active(){compare.as_ref().map(|c|&c.original).or(v.preview.as_ref())}else{v.preview.as_ref()};
-        if let (Some((s,ox,oy)),Some(surface),Some(img))=(v.fit(w,h),surface,v.image.as_ref()) {
-            let _=cr.save();cr.translate(ox,oy);cr.scale(s,s);
-            let _=cr.save();
-            cr.scale(img.width() as f64/surface.width() as f64,img.height() as f64/surface.height() as f64);
-            let _=cr.set_source_surface(surface,0.,0.);let _=cr.paint();let _=cr.restore();
-            let trim=self.trim_for_dpi(v.dpi);
-            for (i,r) in v.regions.iter().enumerate() {
-                let corners=r.with_trim(trim,img.width(),img.height()).corners();let selected=v.selected==Some(i);
-                let (red,green,blue)=if selected{(1.,0.82,0.16)}else{(0.17,0.85,0.42)};
-                cr.set_line_width(if selected{3./s}else{2./s});
-                cr.set_source_rgb(red,green,blue);
-                cr.move_to(corners[0].0 as f64,corners[0].1 as f64);
-                for &(x,y) in &corners[1..]{cr.line_to(x as f64,y as f64);}
-                cr.close_path();let _=cr.stroke();
-                let (x,y)=corners[0];cr.rectangle(x as f64,y as f64,55./s,23./s);
-                cr.set_source_rgb(red,green,blue);let _=cr.fill();
-                cr.set_source_rgb(0.08,0.10,0.09);cr.set_font_size(13./s);
-                cr.move_to(x as f64+5./s,y as f64+16./s);
-                let _=cr.show_text(&if r.turns==0{format!("{}",i+1)}else{format!("{}  {}°",i+1,r.turns as u16*90)});
-            }
-            if let Some((x1,y1,x2,y2))=v.drag {
-                cr.set_source_rgb(1.,0.82,0.16);cr.set_line_width(2./s);
-                cr.rectangle(x1.min(x2) as f64,y1.min(y2) as f64,(x1-x2).abs() as f64,(y1-y2).abs() as f64);let _=cr.stroke();
-            }
-            let _=cr.restore();
+        if let (Some(r),Some(surface),Some(img))=(v.regions.first(),surface,v.image.as_ref()){
+            let crop=r.with_trim(self.trim_for_dpi(v.dpi),img.width(),img.height());
+            draw_photo(cr,w,h,surface,img.dimensions(),&crop);
         }else{
             cr.set_source_rgb(0.83,0.84,0.85);cr.set_font_size(17.);
-            let msg="Scanner auswählen und scannen oder ein Scanbild öffnen";
+            let msg=if v.image.is_some(){"Kein Foto erkannt – erneut scannen"}else{"Scanner auswählen und scannen"};
             if let Ok(e)=cr.text_extents(msg){cr.move_to(((w as f64-e.width())/2.).max(8.),h as f64/2.);let _=cr.show_text(msg);}
         }
     }
@@ -1032,9 +938,7 @@ impl Ui {
         macro_rules! click{($field:ident,$action:expr)=>{{let u=Rc::clone(self);self.$field.connect_clicked(move |_|($action)(&u));}}}
         click!(refresh,|u:&Rc<Ui>|u.refresh(true));
         click!(scan,|u:&Rc<Ui>|u.scan());
-        click!(open,|u:&Rc<Ui>|u.open_dialog(false));
-        click!(browse,|u:&Rc<Ui>|u.open_dialog(true));
-        click!(detect,|u:&Rc<Ui>|u.redetect());
+        click!(browse,|u:&Rc<Ui>|u.folder_dialog());
         click!(export_button,|u:&Rc<Ui>|u.export());
         click!(cancel_button,|u:&Rc<Ui>|u.cancel_operation());
         click!(compare_detail,|u:&Rc<Ui>|u.show_comparison_detail());
@@ -1043,21 +947,15 @@ impl Ui {
             u.canvas.queue_draw();
         });
         let u=self.clone();self.scan_mode.connect_changed(move|_|u.controls());
-        click!(whole,|u:&Rc<Ui>|{
-            {let mut v=u.view.borrow_mut();if let Some(img)=v.image.as_ref(){let (w,h)=img.dimensions();
-                v.regions=vec![Region::from_rect(0.,0.,w as f32,h as f32)];v.selected=Some(0);}}
-            u.controls();
-        });
-        click!(delete,|u:&Rc<Ui>|{
-            {let mut v=u.view.borrow_mut();if let Some(i)=v.selected.take(){if i<v.regions.len(){v.regions.remove(i);}}
-                if !v.regions.is_empty(){v.selected=Some(0);}}
-            u.controls();
-        });
-        click!(clear,|u:&Rc<Ui>|{{let mut v=u.view.borrow_mut();v.regions.clear();v.selected=None;}u.controls();});
-        click!(rotate_left,|u:&Rc<Ui>|u.selected_action(|r|r.turns=(r.turns+3)%4));
-        click!(rotate_right,|u:&Rc<Ui>|u.selected_action(|r|r.turns=(r.turns+1)%4));
         let u=self.clone();self.angle.connect_value_changed(move|a|{
             if !u.changing_angle.get(){u.selected_action(|r|r.angle=(a.value() as f32).to_radians());}
+        });
+        let u=self.clone();self.rotation.connect_changed(move|rotation|{
+            if !u.changing_rotation.get(){
+                if let Some(turns)=rotation.active_id().and_then(|s|s.parse::<u8>().ok()){
+                    u.selected_action(|r|r.turns=turns%4);
+                }
+            }
         });
         let u=self.clone();self.trim.connect_value_changed(move|_|u.canvas.queue_draw());
         let u=self.clone();self.format.connect_changed(move|_|u.controls());
@@ -1065,12 +963,6 @@ impl Ui {
             if !u.changing_scan_resolution.get(){
                 if let Some(dpi)=u.scan_dpi(){u.preferred_scan_dpi.set(dpi);}
                 u.request_geometry();
-            }
-        });
-        let u=self.clone();self.scan_area.connect_changed(move|_|{
-            if !u.changing_scan_area.get(){
-                u.preferred_scan_area.set(u.selected_scan_area());
-                u.update_scan_area_tooltip();
             }
         });
         let u=self.clone();self.storage_resolution.connect_changed(move|_|{
@@ -1088,40 +980,6 @@ impl Ui {
         self.date.add_controller(focus);
         let u=self.clone();self.device.connect_changed(move|_|{if !u.busy.get(){u.request_resolutions();}});
         let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
-        let gesture=gtk::GestureDrag::new();gesture.set_button(1);
-        let u=self.clone();gesture.connect_drag_begin(move|_,x,y|{
-            if !u.busy.get()&&u.dust_series.borrow().is_none(){let mut v=u.view.borrow_mut();
-                if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.drag=Some((x,y,x,y));}}
-        });
-        let u=self.clone();gesture.connect_drag_update(move|g,dx,dy|{
-            if let Some((x,y))=g.start_point(){
-                let mut v=u.view.borrow_mut();
-                if let (Some((x1,y1,_,_)),Some((x2,y2)))=(v.drag,v.to_image(u.canvas.width(),u.canvas.height(),x+dx,y+dy,true)){
-                    v.drag=Some((x1,y1,x2,y2));
-                }
-            }
-            u.canvas.queue_draw();
-        });
-        let u=self.clone();gesture.connect_drag_end(move|g,dx,dy|{
-            if let Some((x,y))=g.start_point(){
-                let mut v=u.view.borrow_mut();
-                if let (Some((x1,y1,_,_)),Some((x2,y2)))=(v.drag.take(),v.to_image(u.canvas.width(),u.canvas.height(),x+dx,y+dy,true)){
-                    if dx.abs()>5. && dy.abs()>5. {
-                        v.regions.push(Region::from_rect(x1,y1,x2,y2));v.selected=Some(v.regions.len()-1);
-                    }else{v.selected=u.region_at(&v,x2,y2);}
-                }
-            }
-            u.controls();
-        });
-        self.canvas.add_controller(gesture);
-        // GestureDrag may not recognise a stationary click; use a separate click controller.
-        let click=gtk::GestureClick::new();click.set_button(1);
-        let u=self.clone();click.connect_released(move|_,_,x,y|{
-            if u.busy.get()||u.dust_series.borrow().is_some(){return;}
-            {let mut v=u.view.borrow_mut();if let Some((x,y))=v.to_image(u.canvas.width(),u.canvas.height(),x,y,false){v.selected=u.region_at(&v,x,y);}}
-            u.controls();
-        });
-        self.canvas.add_controller(click);
         let u=self.clone();self.window.connect_close_request(move|_|{
             if u.busy.get(){u.status.set_text("Bitte zuerst den laufenden Vorgang abbrechen oder abschließen.");glib::Propagation::Stop}
             else{u.trim.update();let _=u.normalize_date();u.save_settings();glib::Propagation::Proceed}
@@ -1156,14 +1014,11 @@ mod ui_tests {
         let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan.Test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
-        let cfg=Settings{dpi:1200,output_dpi:600,scan_area:"unknown".into(),date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
         ui.controls();
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());
-        assert!(!ui.scan_area.is_sensitive());
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert_eq!(ui.settings().scan_area,"full");
         ui.apply_scan_resolutions(&[150,300]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(300));
@@ -1171,22 +1026,12 @@ mod ui_tests {
         assert_eq!(ui.settings().dpi,1200);
         let geometry=scanner::parse_geometry(" -l 0..216mm [0]\n -t 0..297mm [0]\n -x 0..216mm [216]\n -y 0..297mm [297]").unwrap();
         ui.apply_scan_geometry(Some(geometry));ui.controls();
-        assert!(ui.scan_area.is_sensitive());
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert!(ui.scan_area.set_active_id(Some("half")));
-        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halbe Höhe");
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
-        // The real changed handler saves this preference. The test drives
-        // the widgets directly without connecting signals or writing config.
-        ui.preferred_scan_area.set(ui.selected_scan_area());
+        assert!(ui.geometry_ready.get());
+        assert!(ui.scan_geometry.get().is_some());
         ui.apply_scan_geometry(None);ui.controls();
-        assert!(!ui.scan_area.is_sensitive());
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Full);
-        assert_eq!(ui.settings().scan_area,"half");
+        assert!(ui.geometry_ready.get());
+        assert!(ui.scan_geometry.get().is_none());
         ui.apply_scan_geometry(Some(geometry));ui.controls();
-        assert_eq!(ui.selected_scan_area(),scanner::ScanArea::Half);
-        assert_eq!(ui.scan_area.active_text().unwrap().as_str(),"Halbe Höhe");
-        assert!(!ui.scan_area.set_active_id(Some("quarter")));
         ui.apply_scan_resolutions(&[150,300,600,1200,2400,4800]);
         ui.controls();
         assert_eq!(ui.scan_dpi(),Some(1200));
@@ -1250,14 +1095,13 @@ mod ui_tests {
         ui.trim.set_value(0.4);
         for (button,_) in &buttons{assert!(button.is_sensitive());}
         assert!((ui.trim_for_dpi(Some(600))-0.1*600./25.4).abs()<0.0001);
-        // Neither the selected nor the unselected outline may tint the photo.
+        // The cropped preview must show the photo without a colored overlay.
         {
             let mut view=ui.view.borrow_mut();
             view.preview=Some(preview_surface(view.image.as_ref().unwrap()).unwrap());
             view.regions=vec![Region::from_rect(2.,2.,30.,30.)];
         }
-        for selected in [None,Some(0)] {
-            ui.view.borrow_mut().selected=selected;
+        {
             let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
             let cr=cairo::Context::new(&target).unwrap();
             ui.draw(&cr,200,200);
@@ -1268,7 +1112,7 @@ mod ui_tests {
         }
         {
             let mut view=ui.view.borrow_mut();
-            view.preview=None;view.regions.clear();view.selected=None;
+            view.preview=None;view.regions.clear();
         }
         ui.view.borrow_mut().dpi=None;ui.controls();
         assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (px)");
@@ -1300,11 +1144,26 @@ mod ui_tests {
         assert!(!ui.busy.get());
         assert_eq!(ui.scan_dpi(),Some(600));
         assert!(ui.scan.is_sensitive());
-        assert!(ui.scan_area.is_sensitive());
+        assert!(ui.geometry_ready.get());
         assert!(ui.resolution.set_active_id(Some("4800")));
         ui.request_geometry();
         assert!(!ui.busy.get());
         assert!(ui.geometry_ready.get());
+        // Verify all four absolute clockwise rotations on a non-square image.
+        let colors=[[255,0,0],[0,255,0],[0,0,255],[255,255,0]];
+        let rgb=RgbImage::from_fn(40,20,|x,y|image::Rgb(colors[(x>=20) as usize+2*(y>=10) as usize]));
+        let surface=preview_surface(&rgb).unwrap();
+        let mut r=Region::from_rect(0.,0.,40.,20.);
+        for (turn,expected) in [0x00ff0000u32,0x000000ff,0x00ffff00,0x0000ff00].into_iter().enumerate(){
+            r.turns=turn as _;
+            let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
+            let cr=cairo::Context::new(&target).unwrap();
+            draw_photo(&cr,200,200,&surface,(40,20),&r);
+            drop(cr);
+            let offset=80*target.stride() as usize+70*4;
+            let data=target.data().unwrap();
+            assert_eq!(u32::from_ne_bytes(data[offset..offset+4].try_into().unwrap()) & 0x00ffffff,expected);
+        }
         // The live frame is independent of the previous image and is
         // discarded on completion or cancellation.
         ui.scanning.set(true);

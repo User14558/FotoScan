@@ -367,7 +367,7 @@ mod tests {
         let r=Region::from_rect(20.,20.,140.,100.);
         // At 1200 dpi 0.254 mm equals exactly 12 original pixels per edge.
         let mut o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"jpg".into(),
-            quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::trim_pixels(0.254,0.,Some(1200)),scan_info:None,date};
+            quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::trim_pixels(0.254,Some(1200)),scan_info:None,date};
         export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
         let bytes=std::fs::read(dir.path().join("Foto_20010506_01.jpg")).unwrap();
         assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(48,28));
@@ -385,7 +385,7 @@ mod tests {
         let r=Region::from_rect(40.,40.,240.,200.);
         for (i,(extra,w,h)) in [(0.,76,56),(0.25,88,68),(0.5,100,80),(0.75,112,92),(1.,124,104)].into_iter().enumerate(){
             let o=Options {folder:dir.path().to_path_buf(),prefix:"Foto".into(),format:"png".into(),
-                quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::margin_trim_pixels(extra,0.,Some(1200)),scan_info:None,date};
+                quality:95,dpi:Some(1200),output_dpi:Some(600),trim_px:crate::photos::margin_trim_pixels(extra,Some(1200)),scan_info:None,date};
             export(&img,&[r.clone()],&o,&AtomicBool::new(false),|_,_|{}).unwrap();
             let bytes=std::fs::read(dir.path().join(format!("Foto_20010506_{:02}.png",i+1))).unwrap();
             assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8().dimensions(),(w,h));

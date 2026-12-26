@@ -4,7 +4,7 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.29**
+**Entwicklungsstand: v0.1.30**
 
 ## Bedienung
 
@@ -24,7 +24,7 @@ FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner u
 
 ## Experimenteller Dreifachscan zur Staubentfernung
 
-- Der Einzelscan ist standardmäßig aktiv. Für den Dreifachscan dasselbe Foto dreimal bei unveränderter Auflösung auf demselben Scanner scannen. Zwischen den Scans das Foto um ca. 5–10 mm versetzen oder drehen, sodass Staub auf dem Scannerglas nicht an derselben Stelle des Bildmotivs liegt. Das Foto muss jeweils vollständig sichtbar sein. Weitere Fotos am besten entfernen.
+- Beim ersten Start ist der Einzelscan aktiv; danach wird der zuletzt gewählte Scanmodus wiederhergestellt. Für den Dreifachscan dasselbe Foto dreimal bei unveränderter Auflösung auf demselben Scanner scannen. Zwischen den Scans das Foto um ca. 5–10 mm versetzen oder drehen, sodass Staub auf dem Scannerglas nicht an derselben Stelle des Bildmotivs liegt. Das Foto muss jeweils vollständig sichtbar sein. Weitere Fotos am besten entfernen.
 - Die automatisch beendeten Teilscans dürfen unterschiedlich hoch sein. Der erste Scan dient als Referenz. Die Folgescans werden nach ihrem Bildinhalt zugeordnet und subpixelgenau affine ausgerichtet; kleine lokale Farbverschiebungen werden als konstante Kanaloffsets ausgeglichen. Nicht ausreichend sicher zugeordnete, ausgerichtete oder verschobene Fotos können erneut gescannt werden. Bis zum Abschluss ist der Export gesperrt; Abbrechen zwischen Scans lässt den ersten Scan verfügbar.
 - Nur kompakte, von übereinstimmenden Bildinformationen umgebene Ausreißer (bis ca. 0,8 mm) werden korrigiert, wenn beide Folgescans übereinstimmen. Lokale subpixelgenaue Ausrichtung und Farbkorrektur der Umgebung, Schutz echter Motivkanten, sanfte Übergänge in einem schmalen Saum und eine abschließende Prüfung der Farbgradienten reduzieren Fehlkorrekturen. Im Zweifel bleibt das Original unverändert. Fest haftender Staub und bleibende Beschädigungen sind damit nicht entfernbar.
 - Nach Abschluss stehen die direkt anwählbaren Schaltflächen **Scan 1**, **Scan 2**, **Scan 3** und **Verbessertes Bild** unter der Vorschau bereit. Die Vorschauen verwenden die Koordinaten des ersten Scans, Drehung, zusätzlicher Rand und Bildausschnitt gelten gemeinsam. Beim Zoomen werden bei Bedarf hochaufgelöste Ausschnitte nachgeladen. Die Originaldaten der beiden Folgescans werden temporär und verlustfrei im Benutzer-Cache zwischengespeichert und beim nächsten Foto bzw. Beenden freigegeben; falls nicht genügend Speicherplatz verfügbar ist, bleiben diese beiden Vorschauen in Vorschauauflösung sichtbar. **Korrekturdetail** zeigt jede Korrektur vergrößert im Vorher/Nachher-Vergleich. Zurück/Weiter oder die Pfeiltasten blättern; die letzte Position bleibt beim erneuten Öffnen erhalten. Jede Korrektur kann einzeln deaktiviert bzw. wieder aktiviert werden. Exportiert wird stets das verbesserte Bild mit den noch aktiven Korrekturen, auch wenn gerade ein Originalscan angezeigt wird.
@@ -47,11 +47,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.29-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.30-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.29-Linux-x64.tar.gz
-cd FotoScan-v0.1.29-Linux-x64
+tar -xzf FotoScan-v0.1.30-Linux-x64.tar.gz
+cd FotoScan-v0.1.30-Linux-x64
 ./FotoScan
 ```
 
@@ -76,4 +76,4 @@ cargo build --release
 ./target/release/fotoscan
 ```
 
-Konfiguration: `$XDG_CONFIG_HOME/FotoScan/settings.json` oder `~/.config/FotoScan/settings.json`. Scanbilder werden nicht in dieser Konfiguration abgelegt.
+Konfiguration: `$XDG_CONFIG_HOME/FotoScan/settings.json` oder `~/.config/FotoScan/settings.json`. Gespeichert werden Scannerwahl, Scan- und Speicherauflösung, Scanmodus, zusätzlicher Rand in Millimetern, Zielordner, Dateiformat, JPEG-Qualität, Dateipräfix und Aufnahmedatum. Frühere Einstellungen für Scanbereich und Pixelrand werden ignoriert. Drehung, Zoom, Bildposition und Korrekturauswahl betreffen nur das jeweilige Foto und werden nicht dauerhaft gespeichert. Die Scanner-Eigenschaften liegen getrennt in `scanner-cache.json`. Scanbilder werden nicht in dieser Konfiguration abgelegt.

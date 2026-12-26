@@ -243,7 +243,6 @@ struct Ui {
     comparison:RefCell<Option<Comparison>>,
     cancel_button:gtk::Button,
     rotation:gtk::ComboBoxText,
-    trim_label:gtk::Label,
     trim:gtk::SpinButton,
     folder:gtk::Entry,
     browse:gtk::Button,
@@ -262,9 +261,6 @@ struct Ui {
     live_frame:Arc<Mutex<Option<RgbImage>>>,
     live_surface:RefCell<Option<cairo::ImageSurface>>,
     changing_rotation:Cell<bool>,
-    trim_in_pixels:Cell<bool>,
-    saved_margin_mm:Cell<f64>,
-    saved_margin_px:Cell<f64>,
     changing_storage_resolution:Cell<bool>,
     storage_limit:Cell<Option<u32>>,
     preferred_output_dpi:Cell<u32>,
@@ -364,7 +360,6 @@ impl Ui {
         let preferred_output_dpi=if export::valid_dpi(cfg.output_dpi){cfg.output_dpi}else{600};
         let configured_scan_dpi=if export::valid_dpi(cfg.dpi){cfg.dpi}else{600};
         let trim_mm=if cfg.additional_margin_mm.is_finite(){(cfg.additional_margin_mm.clamp(0.,photos::MAX_EXTRA_MARGIN_MM)*10.).round()/10.}else{0.};
-        let trim_px=if cfg.additional_margin_px.is_finite(){cfg.additional_margin_px.clamp(0.,photos::MAX_EXTRA_MARGIN_PX)}else{0.};
         register_app_icon();
         let window=gtk::ApplicationWindow::builder().application(app)
             .title(format!("FotoScan {}",env!("CARGO_PKG_VERSION")))
@@ -421,7 +416,7 @@ impl Ui {
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
         let scan_heading=label("Scannen");scan_heading.add_css_class("title-3");sidebar.append(&scan_heading);
         row(&sidebar,"Scanauflösung",&resolution);
-        let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
+        let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],cfg.scan_mode_id());
         scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
         row(&sidebar,"Scanmodus",&scan_mode);
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
@@ -473,9 +468,9 @@ impl Ui {
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
             window,canvas,viewport:Cell::new(PhotoViewport::default()),mouse_position:Cell::new(None),drag_start:Cell::new(None),preview_tile:RefCell::new(None),zoom_bar,zoom_out,zoom_in,zoom_fit,zoom_native,zoom_percent,comparison_row:caption_row,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_buttons,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
-            rotation,trim_label,trim,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
+            rotation,trim,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
-            changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            changing_rotation:Cell::new(false),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),scanner_resolutions:RefCell::new(Vec::new()),shown_scan_resolutions:RefCell::new(Vec::new()),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
@@ -598,10 +593,9 @@ impl Ui {
         self.quality.active_id().and_then(|s|s.parse().ok()).unwrap_or(95)
     }
     fn settings(&self)->Settings {
-        let (trim_mm,trim_px)=self.trim_values();
         Settings {device:self.device.active_id().map(|s|s.to_string()).unwrap_or_else(||self.saved_device.borrow().clone()),
-            dpi:self.preferred_scan_dpi.get(),quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
-            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),additional_margin_mm:trim_mm,additional_margin_px:trim_px}
+            dpi:self.preferred_scan_dpi.get(),scan_mode:if self.scan_mode.active_id().as_deref()==Some("triple"){"triple".into()}else{"single".into()},quality:self.quality(),format:self.format(),directory:self.folder.text().to_string(),
+            prefix:self.prefix.text().to_string(),output_dpi:self.preferred_output_dpi.get(),date:self.saved_date.borrow().clone(),additional_margin_mm:self.trim.value()}
     }
     fn save_settings(&self) {
         if let Err(e)=self.settings().save() {self.status.set_text(&format!("Einstellungen nicht gespeichert: {e}"));}
@@ -638,34 +632,8 @@ impl Ui {
         }
         self.changing_storage_resolution.set(false);
     }
-    fn trim_values(&self)->(f64,f64) {
-        if self.trim_in_pixels.get(){(self.saved_margin_mm.get(),self.trim.value())}
-        else{(self.trim.value(),self.saved_margin_px.get())}
-    }
     fn trim_for_dpi(&self,dpi:Option<u32>)->f32 {
-        let (mm,px)=self.trim_values();
-        photos::margin_trim_pixels(mm,px,dpi)
-    }
-    fn refresh_trim_unit(&self) {
-        let pixels={
-            let v=self.view.borrow();
-            v.image.is_some() && v.dpi.is_none()
-        };
-        if pixels==self.trim_in_pixels.get(){return;}
-        let (mm,px)=self.trim_values();
-        self.saved_margin_mm.set(mm);self.saved_margin_px.set(px);
-        self.trim_in_pixels.set(pixels);
-        if pixels {
-            self.trim_label.set_text("Zusätzlicher Rand (px)");
-            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_PX);self.trim.set_increments(1.,10.);
-            self.trim.set_digits(0);self.trim.set_value(px);
-            self.trim.set_tooltip_text(Some("Ohne bekannte Scanauflösung wird vorhandener Rand in Originalpixeln ergänzt (0 = unverändert)."));
-        }else{
-            self.trim_label.set_text("Zusätzlicher Rand (mm)");
-            self.trim.set_range(0.,photos::MAX_EXTRA_MARGIN_MM);self.trim.set_increments(0.1,0.5);
-            self.trim.set_digits(1);self.trim.set_value(mm);
-            self.trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
-        }
+        photos::margin_trim_pixels(self.trim.value(),dpi)
     }
     fn normalize_date(&self)->Result<Option<chrono::NaiveDate>,String> {
         match export::parse_date(self.date.text().as_str()) {
@@ -709,7 +677,8 @@ impl Ui {
         self.folder.set_sensitive(!busy);self.browse.set_sensitive(!busy);self.format.set_sensitive(!busy);
         self.prefix.set_sensitive(!busy);self.quality_row.set_visible(self.format()=="jpg");
         self.quality.set_sensitive(!busy&&self.format()=="jpg");
-        self.refresh_trim_unit();self.trim.set_sensitive(!busy);
+        let margin_available={let v=self.view.borrow();v.image.is_none()||v.dpi.is_some()};
+        self.trim.set_sensitive(!busy&&margin_available);
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
         self.changing_rotation.set(true);
@@ -1247,7 +1216,7 @@ impl Ui {
             let canvas=self.canvas.clone();
             button.connect_toggled(move|b|{if b.is_active(){canvas.queue_draw();}});
         }
-        let u=self.clone();self.scan_mode.connect_changed(move|_|u.controls());
+        let u=self.clone();self.scan_mode.connect_changed(move|_|{u.controls();u.save_settings();});
         let u=self.clone();self.rotation.connect_changed(move|rotation|{
             if !u.changing_rotation.get(){
                 if let Some(turns)=rotation.active_id().and_then(|s|s.parse::<u8>().ok()){
@@ -1388,7 +1357,7 @@ mod ui_tests {
         let app=gtk::Application::builder().application_id("io.github.User14558.FotoScan.Test")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
-        let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
+        let cfg=Settings{dpi:1200,output_dpi:600,scan_mode:"triple".into(),date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
         // Both the titlebar icon and the default for auxiliary windows
         // resolve without relying on an installed icon or the working dir.
@@ -1422,6 +1391,11 @@ mod ui_tests {
         assert_eq!(output_heading.text().as_str(),"Ausgabe");
         assert!(output_heading.margin_top()>=10);
         ui.controls();
+        assert_eq!(ui.scan_mode.active_id().as_deref(),Some("triple"));
+        assert_eq!(ui.scan.label().as_deref(),Some("Scan 1/3"));
+        assert_eq!(ui.settings().scan_mode,"triple");
+        ui.scan_mode.set_active_id(Some("single"));ui.controls();
+        assert_eq!(ui.settings().scan_mode,"single");
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());
         ui.apply_scan_resolutions(&[150,300]);
@@ -1486,7 +1460,8 @@ mod ui_tests {
         assert!(!ui.resolution.set_active_id(Some("300")));
         assert!(!ui.storage_resolution.set_active_id(Some("1200")));
         assert_eq!(ui.scan_dpi(),Some(1200));
-        assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (mm)");
+        let trim_label=ui.trim.parent().unwrap().first_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(trim_label.text().as_str(),"Zusätzlicher Rand (mm)");
         assert_eq!(ui.trim.value(),0.);
         assert!((ui.trim_for_dpi(Some(600))-0.5*600./25.4).abs()<0.0001);
         assert_eq!(ui.trim.adjustment().lower(),0.);
@@ -1523,19 +1498,19 @@ mod ui_tests {
             let mut view=ui.view.borrow_mut();
             view.preview=None;view.regions.clear();
         }
+        // No imported images or pixel-margin settings remain. If density
+        // is missing defensively, do not alter the crop or the saved mm value.
         ui.view.borrow_mut().dpi=None;ui.controls();
-        assert_eq!(ui.trim_label.text().as_str(),"Zusätzlicher Rand (px)");
-        assert_eq!(ui.trim.value(),0.);
-        assert_eq!(ui.trim.digits(),0);
-        assert_eq!(ui.trim.adjustment().step_increment(),1.);
-        ui.trim.set_value(-4.);
+        assert_eq!(trim_label.text().as_str(),"Zusätzlicher Rand (mm)");
+        assert!((ui.trim.value()-0.4).abs()<0.0001);
+        assert_eq!(ui.trim.digits(),1);
         assert_eq!(ui.trim_for_dpi(None),0.);
-        ui.trim.set_value(4.);
-        assert_eq!(ui.trim_for_dpi(None),-4.);
+        assert!(!ui.trim.is_sensitive());
         ui.view.borrow_mut().dpi=Some(600);ui.controls();
         assert!((ui.trim.value()-0.4).abs()<0.0001);
+        assert!(ui.trim.is_sensitive());
         ui.view.borrow_mut().dpi=None;ui.controls();
-        assert_eq!(ui.trim.value(),4.);
+        assert!((ui.settings().additional_margin_mm-0.4).abs()<0.0001);
         assert_eq!(ui.output_dpi(),None);
         assert!(!ui.storage_resolution.is_sensitive());
         ui.format.set_active_id(Some("png"));ui.controls();

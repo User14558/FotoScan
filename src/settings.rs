@@ -2,15 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf,collections::BTreeMap};
 use crate::scanner::{Device,Capabilities,Geometry};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub device: String,
     pub dpi: u32,
+    pub scan_mode: String,
     pub quality: u8,
     pub output_dpi: u32,
     pub additional_margin_mm: f64,
-    pub additional_margin_px: f64,
     pub date: String,
     pub format: String,
     pub directory: String,
@@ -21,10 +21,10 @@ impl Default for Settings {
         Self {
             device: String::new(),
             dpi: 600,
+            scan_mode: "single".into(),
             quality: 95,
             output_dpi: 600,
             additional_margin_mm: 0.,
-            additional_margin_px: 0.,
             date: String::new(),
             format: "jpg".into(),
             directory: String::new(),
@@ -40,6 +40,11 @@ fn config_dir() -> Option<PathBuf> {
     Some(home.join("FotoScan"))
 }
 impl Settings {
+    /// Unknown modes in a newer or manually edited configuration are
+    /// treated as the safe default, without discarding other preferences.
+    pub fn scan_mode_id(&self) -> &str {
+        if self.scan_mode == "triple" { "triple" } else { "single" }
+    }
     pub fn load() -> Self {
         config_dir().map(|p|p.join("settings.json")).and_then(|p| std::fs::read(p).ok())
             .and_then(|v| serde_json::from_slice::<Self>(&v).ok())
@@ -146,19 +151,34 @@ mod tests {
         assert_eq!(cfg.dpi,1200);
         assert_eq!(cfg.output_dpi,600);
         assert_eq!(cfg.additional_margin_mm,0.);
-        assert_eq!(cfg.additional_margin_px,0.);
+        assert_eq!(cfg.scan_mode_id(),"single");
+        assert!(!serde_json::to_value(&cfg).unwrap().as_object().unwrap().contains_key("additional_margin_px"));
         assert_eq!(cfg.quality,90);
         assert_eq!(cfg.prefix,"Scan");
         assert!(cfg.date.is_empty());
     }
     #[test]
-    fn settings_round_trip_stores_both_resolutions_and_last_date() {
-        let cfg=Settings {dpi:1200,output_dpi:300,additional_margin_mm:0.35,additional_margin_px:4.,date:"06.05.2001".into(),..Settings::default()};
+    fn settings_round_trip_stores_all_persistent_controls() {
+        let cfg=Settings {
+            device:"pixma:scanner".into(),dpi:1200,scan_mode:"triple".into(),
+            quality:90,output_dpi:300,additional_margin_mm:0.4,
+            date:"06.05.2001".into(),format:"tif".into(),
+            directory:"/home/user/Bilder".into(),prefix:"Archiv".into(),
+        };
         let decoded:Settings=serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
-        assert_eq!(decoded.dpi,1200);
-        assert_eq!(decoded.output_dpi,300);
-        assert_eq!(decoded.additional_margin_mm,0.35);
-        assert_eq!(decoded.additional_margin_px,4.);
-        assert_eq!(decoded.date,"06.05.2001");
+        assert_eq!(decoded,cfg);
+        assert_eq!(decoded.scan_mode_id(),"triple");
+    }
+    #[test]
+    fn obsolete_fields_and_unrecognized_mode_do_not_discard_preferences() {
+        let cfg:Settings=serde_json::from_str(r#"{"scan_mode":"quad","additional_margin_px":42,"additional_margin_mm":1.2,"scan_area":"quarter","dpi":1200,"prefix":"Alt"}"#).unwrap();
+        assert_eq!(cfg.scan_mode_id(),"single");
+        assert_eq!(cfg.additional_margin_mm,1.2);
+        assert_eq!(cfg.dpi,1200);
+        assert_eq!(cfg.prefix,"Alt");
+        let value=serde_json::to_value(&cfg).unwrap();
+        let fields=value.as_object().unwrap();
+        assert!(!fields.contains_key("additional_margin_px"));
+        assert!(!fields.contains_key("scan_area"));
     }
 }

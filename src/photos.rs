@@ -64,10 +64,10 @@ impl Region {
 }
 
 /// A physical edge adjustment is always converted using the source scan
-/// density, never the chosen output resolution. Imported images with an
-/// unknown density use an independent pixel adjustment.
-pub fn trim_pixels(mm:f64,px:f64,scan_dpi:Option<u32>)->f32 {
-    let v=match scan_dpi {Some(dpi)=>mm*dpi as f64/25.4,None=>px};
+/// density, never the chosen output resolution. If density is unavailable,
+/// no physical adjustment can be applied.
+pub fn trim_pixels(mm:f64,scan_dpi:Option<u32>)->f32 {
+    let v=match scan_dpi {Some(dpi)=>mm*dpi as f64/25.4,None=>0.};
     if v.is_finite(){v as f32}else{0.}
 }
 
@@ -75,12 +75,9 @@ pub fn trim_pixels(mm:f64,px:f64,scan_dpi:Option<u32>)->f32 {
 /// then extend the region into captured surroundings.
 pub const BASE_TRIM_MM:f64=0.5;
 pub const MAX_EXTRA_MARGIN_MM:f64=5.;
-pub const MAX_EXTRA_MARGIN_PX:f64=150.;
-pub fn margin_trim_pixels(extra_mm:f64,extra_px:f64,scan_dpi:Option<u32>)->f32{
+pub fn margin_trim_pixels(extra_mm:f64,scan_dpi:Option<u32>)->f32{
     let extra=if extra_mm.is_finite(){extra_mm.clamp(0.,MAX_EXTRA_MARGIN_MM)}else{0.};
-    let px=if extra_px.is_finite(){extra_px.clamp(0.,MAX_EXTRA_MARGIN_PX)}else{0.};
-    // Without a known physical density a millimetre inset cannot be computed.
-    trim_pixels(BASE_TRIM_MM-extra,-px,scan_dpi)
+    trim_pixels(BASE_TRIM_MM-extra,scan_dpi)
 }
 
 // A small closing operation connects weak edges and bridges tiny highlights.
@@ -623,30 +620,29 @@ mod tests {
     #[test]
     fn additional_margin_reverses_the_safety_inset(){
         for dpi in [300,600,1200,4800]{
-            let base=margin_trim_pixels(0.,0.,Some(dpi));
+            let base=margin_trim_pixels(0.,Some(dpi));
             for (margin,actual) in [(0.,0.5),(0.25,0.25),(0.5,0.),(0.75,-0.25),(1.,-0.5),(5.,-4.5)]{
-                let pixels=margin_trim_pixels(margin,0.,Some(dpi));
+                let pixels=margin_trim_pixels(margin,Some(dpi));
                 assert!((pixels as f64-actual*dpi as f64/25.4).abs()<0.0001);
             }
-            assert_eq!(margin_trim_pixels(-1.,0.,Some(dpi)),base);
-            assert_eq!(margin_trim_pixels(10.,0.,Some(dpi)),margin_trim_pixels(5.,0.,Some(dpi)));
+            assert_eq!(margin_trim_pixels(-1.,Some(dpi)),base);
+            assert_eq!(margin_trim_pixels(10.,Some(dpi)),margin_trim_pixels(5.,Some(dpi)));
             let r=Region::from_rect(500.,500.,4500.,3500.);
             let cropped=r.with_trim(base,5000,4000);
             assert!((cropped.width-(4000.-2.*base)).abs()<0.0005);
-            let unchanged=r.with_trim(margin_trim_pixels(0.5,0.,Some(dpi)),5000,4000);
+            let unchanged=r.with_trim(margin_trim_pixels(0.5,Some(dpi)),5000,4000);
             assert_eq!(unchanged.corners(),r.corners());
         }
-        assert_eq!(margin_trim_pixels(0.,0.,None),0.);
-        assert_eq!(margin_trim_pixels(0.,7.,None),-7.);
-        assert_eq!(margin_trim_pixels(0.,-7.,None),0.);
+        assert_eq!(margin_trim_pixels(0.,None),0.);
+        assert_eq!(margin_trim_pixels(2.,None),0.);
     }
     #[test]
     fn millimeter_margin_scales_with_original_scan_density() {
         for dpi in [150,300,600,1200] {
-            let px=trim_pixels(0.2,7.,Some(dpi));
+            let px=trim_pixels(0.2,Some(dpi));
             assert!((px as f64-0.2*dpi as f64/25.4).abs()<0.00001);
         }
-        assert_eq!(trim_pixels(0.2,-3.,None),-3.);
+        assert_eq!(trim_pixels(0.2,None),0.);
     }
     #[test]
     fn inset_is_symmetric_in_rotated_photo_coordinates() {

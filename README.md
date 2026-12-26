@@ -4,7 +4,7 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.22**
+**Entwicklungsstand: v0.1.23**
 
 ## Bedienung
 
@@ -47,11 +47,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.22-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.23-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.22-Linux-x64.tar.gz
-cd FotoScan-v0.1.22-Linux-x64
+tar -xzf FotoScan-v0.1.23-Linux-x64.tar.gz
+cd FotoScan-v0.1.23-Linux-x64
 ./FotoScan
 ```
 

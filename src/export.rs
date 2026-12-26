@@ -130,9 +130,10 @@ fn exif(date:Option<NaiveDate>,scan:Option<&ScanInfo>)->Vec<u8>{
 
     let mut detailed=Vec::new();
     if let Some(date)=date {
-        // Old paper photos usually have no known exposure time. Midnight
-        // is solely a compatibility placeholder for DateTimeOriginal.
-        detailed.push(ascii_entry(0x9003,&format!("{} 00:00:00",date.format("%Y:%m:%d"))));
+        // Old paper photos usually have no known exposure time. Noon
+        // is solely a placeholder for DateTimeOriginal; it avoids a date
+        // change when a viewer applies a one-hour daylight-saving shift.
+        detailed.push(ascii_entry(0x9003,&format!("{} 12:00:00",date.format("%Y:%m:%d"))));
     }
     if let Some(scan)=scan {
         detailed.push(ascii_entry(0x9004,&scan.digitized.format("%Y:%m:%d %H:%M:%S").to_string()));
@@ -272,7 +273,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([bytes[14],bytes[15]]),600);
         let exif=exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)).unwrap();
         let f=exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap();
-        assert_eq!(f.display_value().to_string(),"1985-04-03 00:00:00");
+        assert_eq!(f.display_value().to_string(),"1985-04-03 12:00:00");
         assert!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).is_none());
     }
     fn ascii_field(exif:&exif::Exif,tag:exif::Tag)->Vec<u8>{
@@ -299,7 +300,7 @@ mod tests {
             assert_eq!(ascii_field(&exif,exif::Tag::Make),b"Canon");
             assert_eq!(ascii_field(&exif,exif::Tag::Model),b"CanoScan LiDE 400");
             assert_eq!(ascii_field(&exif,exif::Tag::Software),concat!("FotoScan ",env!("CARGO_PKG_VERSION")).as_bytes());
-            assert_eq!(exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap().display_value().to_string(),"2001-05-06 00:00:00");
+            assert_eq!(exif.get_field(exif::Tag::DateTimeOriginal,exif::In::PRIMARY).unwrap().display_value().to_string(),"2001-05-06 12:00:00");
             assert_eq!(exif.get_field(exif::Tag::DateTimeDigitized,exif::In::PRIMARY).unwrap().display_value().to_string(),"2026-12-25 11:30:42");
         }
     }
@@ -476,7 +477,7 @@ mod tests {
         // This assertion also handles a test started immediately before midnight.
         assert!([before,after].iter().any(|date|{
             name==format!("Foto_{}_01.jpg",date.format("%Y%m%d")) &&
-                f.display_value().to_string()==format!("{} 00:00:00",date.format("%Y-%m-%d"))
+                f.display_value().to_string()==format!("{} 12:00:00",date.format("%Y-%m-%d"))
         }));
     }
     #[test]

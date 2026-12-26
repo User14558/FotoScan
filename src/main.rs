@@ -24,7 +24,7 @@ enum Message {
     Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
     DustFirst(dust::Frame,u32,scanner::ScanInfo),
     DustSecond(dust::Registered),
-    DustFinished(dust::Outcome,[RgbImage;2]),
+    DustFinished(dust::Outcome,[RgbImage;2],[Option<dust::InspectionSource>;2]),
     Status(String),
     Progress(f64),
     Done(String),
@@ -41,6 +41,7 @@ struct Comparison {
     original:cairo::ImageSurface,
     second:cairo::ImageSurface,
     third:cairo::ImageSurface,
+    inspection:[Option<dust::InspectionSource>;2],
     details:dust::Details,
     position:Rc<Cell<usize>>,
 }
@@ -91,27 +92,112 @@ fn surface_from_rgb(img:&RgbImage)->Result<cairo::ImageSurface,String>{
     Ok(surface)
 }
 
-// Paint the actual output crop in screen coordinates. The preview is
-// the only downsampled surface; export always samples the unmodified
-// full-resolution scan once. The transform matches crop_scaled/rotate90.
-fn draw_photo(cr:&cairo::Context,w:i32,h:i32,surface:&cairo::ImageSurface,source:(u32,u32),r:&Region){
+// Viewport centre in output-oriented original pixels; zoom is relative
+// to the fitted image. Saving never uses any of this viewing geometry.
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct PhotoViewport{zoom:f64,x:f64,y:f64}
+impl Default for PhotoViewport{
+    fn default()->Self{Self{zoom:1.,x:0.,y:0.}}
+}
+#[derive(Clone,Copy)]
+struct PhotoGeometry{w:f64,h:f64,ow:f64,oh:f64,fit:f64}
+impl PhotoGeometry{
+    fn new(w:i32,h:i32,r:&Region)->Self{
+        let (rw,rh)=(r.width.max(1.) as f64,r.height.max(1.) as f64);
+        let (ow,oh)=if r.turns%2==0{(rw,rh)}else{(rh,rw)};
+        let (w,h)=(w.max(1) as f64,h.max(1) as f64);
+        let fit=((w-16.).max(1.)/ow).min((h-16.).max(1.)/oh);
+        Self{w,h,ow,oh,fit}
+    }
+    fn min_zoom(self)->f64{(1./self.fit).min(1.)}
+    fn max_zoom(self)->f64{(8./self.fit).max(1.)}
+}
+impl PhotoViewport{
+    fn clamp(mut self,g:PhotoGeometry)->Self{
+        self.zoom=self.zoom.clamp(g.min_zoom(),g.max_zoom());
+        let scale=self.zoom*g.fit;
+        let mx=((g.ow-g.w/scale)*0.5).max(0.);
+        let my=((g.oh-g.h/scale)*0.5).max(0.);
+        self.x=self.x.clamp(-mx,mx);self.y=self.y.clamp(-my,my);
+        self
+    }
+    fn zoom_to(self,g:PhotoGeometry,zoom:f64,point:(f64,f64))->Self{
+        let old=self.clamp(g);
+        let target=zoom.clamp(g.min_zoom(),g.max_zoom());
+        let change=1./(old.zoom*g.fit)-1./(target*g.fit);
+        Self{zoom:target,x:old.x+(point.0-g.w/2.)*change,y:old.y+(point.1-g.h/2.)*change}.clamp(g)
+    }
+    fn dragged(self,g:PhotoGeometry,dx:f64,dy:f64)->Self{
+        let old=self.clamp(g);let scale=old.zoom*g.fit;
+        Self{x:old.x-dx/scale,y:old.y-dy/scale,..old}.clamp(g)
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SourceRect{x:u32,y:u32,w:u32,h:u32}
+impl SourceRect{
+    fn full(source:(u32,u32))->Self{Self{x:0,y:0,w:source.0,h:source.1}}
+    fn area(self)->u64{self.w as u64*self.h as u64}
+    fn contains(self,b:Self)->bool{self.x<=b.x&&self.y<=b.y&&self.x+self.w>=b.x+b.w&&self.y+self.h>=b.y+b.h}
+    fn expanded(self,pad:u32,source:(u32,u32))->Self{
+        let x=self.x.saturating_sub(pad);let y=self.y.saturating_sub(pad);
+        Self{x,y,w:(self.x+self.w).saturating_add(pad).min(source.0)-x,h:(self.y+self.h).saturating_add(pad).min(source.1)-y}
+    }
+}
+fn visible_source(g:PhotoGeometry,viewport:PhotoViewport,r:&Region,source:(u32,u32))->Option<SourceRect>{
+    let p=viewport.clamp(g);let scale=p.zoom*g.fit;
+    let (x0,y0)=((p.x-g.w/2./scale).max(-g.ow/2.),(p.y-g.h/2./scale).max(-g.oh/2.));
+    let (x1,y1)=((p.x+g.w/2./scale).min(g.ow/2.),(p.y+g.h/2./scale).min(g.oh/2.));
+    if x1<=x0||y1<=y0{return None;}
+    let theta=(r.turns%4) as f64*std::f64::consts::FRAC_PI_2-r.angle as f64;
+    let (s,c)=theta.sin_cos();
+    let pts=[(x0,y0),(x1,y0),(x0,y1),(x1,y1)].map(|(x,y)|(r.cx as f64+c*x+s*y,r.cy as f64-s*x+c*y));
+    let l=(pts.iter().map(|p|p.0).fold(f64::INFINITY,f64::min).floor()-2.).clamp(0.,source.0 as f64) as u32;
+    let t=(pts.iter().map(|p|p.1).fold(f64::INFINITY,f64::min).floor()-2.).clamp(0.,source.1 as f64) as u32;
+    let rr=(pts.iter().map(|p|p.0).fold(f64::NEG_INFINITY,f64::max).ceil()+2.).clamp(0.,source.0 as f64) as u32;
+    let bb=(pts.iter().map(|p|p.1).fold(f64::NEG_INFINITY,f64::max).ceil()+2.).clamp(0.,source.1 as f64) as u32;
+    if rr>l&&bb>t{Some(SourceRect{x:l,y:t,w:rr-l,h:bb-t})}else{None}
+}
+struct PreviewTile{view:usize,rect:SourceRect,surface:cairo::ImageSurface}
+const MAX_TILE_PIXELS:u64=12_000_000;
+
+// The same transform paints both the fast overview and an original-pixel
+// tile in the scan coordinate system. The crop and export never change.
+fn draw_photo_view(cr:&cairo::Context,w:i32,h:i32,surface:&cairo::ImageSurface,source:SourceRect,r:&Region,viewport:PhotoViewport){
+    let g=PhotoGeometry::new(w,h,r);let p=viewport.clamp(g);
+    let scale=g.fit*p.zoom;
     let (rw,rh)=(r.width.max(1.) as f64,r.height.max(1.) as f64);
-    let (ow,oh)=if r.turns%2==0{(rw,rh)}else{(rh,rw)};
-    let scale=((w.max(1) as f64-16.).max(1.)/ow).min((h.max(1) as f64-16.).max(1.)/oh);
     let _=cr.save();
-    cr.translate(w as f64/2.,h as f64/2.);cr.scale(scale,scale);
+    cr.translate(g.w/2.,g.h/2.);cr.scale(scale,scale);cr.translate(-p.x,-p.y);
     cr.rotate((r.turns%4) as f64*std::f64::consts::FRAC_PI_2);
     cr.rectangle(-rw/2.,-rh/2.,rw,rh);cr.clip();
     cr.set_source_rgb(1.,1.,1.);let _=cr.paint();
     cr.rotate(-(r.angle as f64));cr.translate(-(r.cx as f64),-(r.cy as f64));
-    cr.scale(source.0 as f64/surface.width() as f64,source.1 as f64/surface.height() as f64);
-    let _=cr.set_source_surface(surface,0.,0.);let _=cr.paint();
+    cr.translate(source.x as f64,source.y as f64);
+    cr.scale(source.w as f64/surface.width() as f64,source.h as f64/surface.height() as f64);
+    let pattern=cairo::SurfacePattern::create(surface);
+    pattern.set_filter(if scale>=2.&&source.w==surface.width() as u32{cairo::Filter::Nearest}else{cairo::Filter::Good});
+    let _=cr.set_source(&pattern);let _=cr.paint();
     let _=cr.restore();
+}
+#[cfg(test)]
+fn draw_photo(cr:&cairo::Context,w:i32,h:i32,surface:&cairo::ImageSurface,source:(u32,u32),r:&Region){
+    draw_photo_view(cr,w,h,surface,SourceRect::full(source),r,PhotoViewport::default());
 }
 
 struct Ui {
     window:gtk::ApplicationWindow,
     canvas:gtk::DrawingArea,
+    viewport:Cell<PhotoViewport>,
+    mouse_position:Cell<Option<(f64,f64)>>,
+    drag_start:Cell<Option<PhotoViewport>>,
+    preview_tile:RefCell<Option<PreviewTile>>,
+    zoom_bar:gtk::Box,
+    zoom_out:gtk::Button,
+    zoom_in:gtk::Button,
+    zoom_fit:gtk::Button,
+    zoom_native:gtk::Button,
+    zoom_percent:gtk::Label,
+    comparison_row:gtk::Box,
     device:gtk::ComboBoxText,
     refresh:gtk::Button,
     resolution:gtk::ComboBoxText,
@@ -272,6 +358,17 @@ impl Ui {
         left.append(&canvas);
         let caption=label("Das oberste Foto wird automatisch erkannt.");
         caption.add_css_class("dim-label");caption.set_wrap(true);caption.set_hexpand(true);
+        let zoom_bar=gtk::Box::new(gtk::Orientation::Horizontal,4);
+        let zoom_out=button("−");zoom_out.set_tooltip_text(Some("Ansicht verkleinern"));
+        let zoom_in=button("+");zoom_in.set_tooltip_text(Some("Ansicht vergrößern"));
+        let zoom_percent=label("100 %");zoom_percent.set_width_chars(6);zoom_percent.set_xalign(0.5);
+        let zoom_fit=button("Einpassen");zoom_fit.set_tooltip_text(Some("Ganzes Foto anzeigen"));
+        let zoom_native=button("100 %");zoom_native.set_tooltip_text(Some("Originalpixelgröße (100 %) anzeigen"));
+        zoom_bar.append(&zoom_out);zoom_bar.append(&zoom_percent);zoom_bar.append(&zoom_in);
+        zoom_bar.append(&zoom_fit);zoom_bar.append(&zoom_native);zoom_bar.set_visible(false);
+        let zoom_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        zoom_row.append(&caption);zoom_row.append(&zoom_bar);left.append(&zoom_row);
+        canvas.set_tooltip_text(Some("Mausrad: Zoomen · Linke Maustaste ziehen: Verschieben"));
         let compare=gtk::Box::new(gtk::Orientation::Horizontal,4);
         compare.set_hexpand(true);compare.set_halign(gtk::Align::Start);
         let compare_buttons=["Scan 1","Scan 2","Scan 3","Verbessertes Bild"].map(gtk::ToggleButton::with_label);
@@ -285,8 +382,8 @@ impl Ui {
         compare_detail.set_tooltip_text(Some("Alle Korrekturstellen mit Vorher/Nachher-Ausschnitten durchblättern"));
         compare_detail.set_visible(false);
         let caption_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
-        caption_row.append(&caption);caption_row.append(&compare);caption_row.append(&compare_detail);
-        left.append(&caption_row);
+        caption_row.append(&compare);caption_row.append(&compare_detail);
+        caption_row.set_visible(false);left.append(&caption_row);
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
         let scan_heading=label("Scannen");scan_heading.add_css_class("title-3");sidebar.append(&scan_heading);
@@ -342,7 +439,7 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_buttons,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
+            window,canvas,viewport:Cell::new(PhotoViewport::default()),mouse_position:Cell::new(None),drag_start:Cell::new(None),preview_tile:RefCell::new(None),zoom_bar,zoom_out,zoom_in,zoom_fit,zoom_native,zoom_percent,comparison_row:caption_row,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_buttons,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
             rotation,trim_label,trim,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
             changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
@@ -538,7 +635,7 @@ impl Ui {
         self.scan.set_label(step.unwrap_or(if self.scan_mode.active_id().as_deref()==Some("triple"){"Scan 1/3"}else{"Scannen"}));
         self.rotation.set_sensitive(editable&&selected.is_some());
         let compared=self.comparison.borrow().is_some();
-        self.comparison_caption.set_visible(!compared);
+        self.comparison_row.set_visible(compared);
         self.compare.set_visible(compared);
         self.compare.set_sensitive(editable);
         self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|!c.details.is_empty()));
@@ -553,6 +650,7 @@ impl Ui {
         self.changing_rotation.set(true);
         self.rotation.set_active_id(Some(&selected.as_ref().map(|r|r.turns%4).unwrap_or(0).to_string()));
         self.changing_rotation.set(false);
+        self.update_zoom_controls();
         self.canvas.queue_draw();
     }
     fn begin(&self,text:&str) {
@@ -578,6 +676,7 @@ impl Ui {
     }
     fn clear_comparison(&self){
         self.comparison.borrow_mut().take();self.compare_buttons[3].set_active(true);
+        self.viewport.set(PhotoViewport::default());self.drag_start.set(None);self.preview_tile.borrow_mut().take();
     }
     fn cancel_operation(&self){
         if self.busy.get(){
@@ -684,6 +783,7 @@ impl Ui {
                 if c.details.toggle(Arc::make_mut(img),p.get()).is_none(){return;}
                 ui.status.set_text(&format!("Dreifachscan: {} Korrekturstellen aktiv, {} Pixel ersetzt.",c.details.active_count(),c.details.active_pixels()));
             }
+            ui.preview_tile.borrow_mut().take();
             changed.set(true);show(p.get());
         });
         // The modal dialog renders the raw changed pixels immediately.
@@ -780,7 +880,13 @@ impl Ui {
                                             let _=tx.send(Message::Status("Scanansichten werden ausgerichtet …".into()));
                                             match dust::aligned_preview(&series.reference,second,&cancel).and_then(|a|
                                                 dust::aligned_preview(&series.reference,&registered,&cancel).map(|b|[a,b])){
-                                                Ok(previews)=>Message::DustFinished(outcome,previews),Err(e)=>Message::Error(e)
+                                                Ok(previews)=>{
+                                                    let _=tx.send(Message::Status("Originalscans für die Detailansicht zwischenspeichern …".into()));
+                                                    let inspection=[dust::InspectionSource::new(&series.reference,second,&cancel).ok(),
+                                                        dust::InspectionSource::new(&series.reference,&registered,&cancel).ok()];
+                                                    if cancel.load(Ordering::Acquire){Message::Error("Scanverarbeitung abgebrochen.".into())}
+                                                    else{Message::DustFinished(outcome,previews,inspection)}
+                                                },Err(e)=>Message::Error(e)
                                             }
                                         },
                                         Err(e)=>Message::Error(e),
@@ -917,9 +1023,10 @@ impl Ui {
                 if let Some(series)=self.dust_series.borrow_mut().as_mut(){series.second=Some(frame);}
                 self.wait_for_dust_scan(3);
             },
-            Message::DustFinished(outcome,[second,third])=>{
-                // Retain only the screen-size aligned views of the second
-                // and third scans. The full corrected first scan is exported.
+            Message::DustFinished(outcome,[second,third],inspection)=>{
+                // Keep fast aligned overviews and optional disk-backed
+                // originals for high-resolution zoom; export stays unchanged.
+                let missing=inspection.iter().any(|source|source.is_none());
                 let surfaces=preview_surface(&outcome.image).and_then(|corrected|
                     surface_from_rgb(&second).and_then(|second|surface_from_rgb(&third).map(|third|(corrected,second,third))));
                 match surfaces{
@@ -928,10 +1035,12 @@ impl Ui {
                         let series=self.dust_series.borrow_mut().take();
                         if let Some(series)=series{
                             let original=self.view.borrow_mut().preview.take();
-                            self.comparison.replace(original.map(|original|Comparison{original,second,third,details:outcome.details,position:Rc::new(Cell::new(0))}));
+                            self.comparison.replace(original.map(|original|Comparison{original,second,third,inspection,details:outcome.details,position:Rc::new(Cell::new(0))}));
                             self.compare_buttons[3].set_active(true);
+                            self.preview_tile.borrow_mut().take();
                             *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,dpi:Some(series.dpi),scan_info:Some(series.info)};
-                            self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Bildansichten und Korrekturdetails prüfen.",outcome.spots,outcome.pixels),true);
+                            self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Bildansichten und Korrekturdetails prüfen.{}",outcome.spots,outcome.pixels,
+                                if missing{" Mindestens ein Originalscan konnte nicht für die hochauflösende Zoomansicht zwischengespeichert werden."}else{""}),true);
                         }else{self.end("Dreifachscan: Referenz fehlt.",false);}
                     }
                 }
@@ -946,6 +1055,52 @@ impl Ui {
         if self.busy.get()||self.dust_series.borrow().is_some(){return;}
         {let mut v=self.view.borrow_mut();if let Some(r)=v.regions.first_mut(){action(r);}}
         self.controls();
+    }
+    fn viewport_geometry(&self)->Option<PhotoGeometry>{
+        if self.scanning.get(){return None;}
+        let v=self.view.borrow();let img=v.image.as_ref()?;let r=v.regions.first()?;
+        let crop=r.with_trim(self.trim_for_dpi(v.dpi),img.width(),img.height());
+        Some(PhotoGeometry::new(self.canvas.width(),self.canvas.height(),&crop))
+    }
+    fn update_zoom_controls(&self){
+        let Some(g)=self.viewport_geometry()else{
+            self.zoom_bar.set_visible(false);
+            self.comparison_caption.set_visible(!self.scanning.get());
+            self.canvas.set_cursor_from_name(None);
+            return;
+        };
+        let v=self.viewport.get().clamp(g);self.viewport.set(v);
+        self.zoom_bar.set_visible(true);self.comparison_caption.set_visible(false);
+        self.zoom_percent.set_text(&format!("{:.0} %",100.*v.zoom*g.fit));
+        self.zoom_out.set_sensitive(v.zoom>g.min_zoom()+0.0001);
+        self.zoom_in.set_sensitive(v.zoom<g.max_zoom()-0.0001);
+        let can_pan=g.ow*v.zoom*g.fit>g.w+0.1||g.oh*v.zoom*g.fit>g.h+0.1;
+        self.canvas.set_cursor_from_name(if self.drag_start.get().is_some(){Some("grabbing")}else if can_pan{Some("grab")}else{None});
+    }
+    fn zoom_by(&self,factor:f64,at:Option<(f64,f64)>){
+        let Some(g)=self.viewport_geometry()else{return;};
+        let old=self.viewport.get();
+        self.viewport.set(old.zoom_to(g,old.zoom*factor,at.unwrap_or((g.w/2.,g.h/2.))));
+        self.update_zoom_controls();self.canvas.queue_draw();
+    }
+    fn zoom_reset(&self,native:bool){
+        let Some(g)=self.viewport_geometry()else{return;};
+        self.viewport.set(PhotoViewport{zoom:if native{1./g.fit}else{1.},..PhotoViewport::default()}.clamp(g));
+        self.drag_start.set(None);self.update_zoom_controls();self.canvas.queue_draw();
+    }
+    fn high_res_tile(&self,view:usize,rect:SourceRect,img:&RgbImage,comparison:Option<&Comparison>)->Option<PreviewTile>{
+        // Extra pixels around the visible area make ordinary dragging
+        // reuse the cached tile instead of re-reading the scan every frame.
+        let mut area=rect.expanded(128,img.dimensions());
+        if area.area()>MAX_TILE_PIXELS{area=rect;}
+        if area.area()>MAX_TILE_PIXELS{return None;}
+        let data=match (view,comparison){
+            (0,Some(c))=>c.details.original_tile(img,area.x,area.y,area.w,area.h),
+            (1,Some(c))=>c.inspection[0].as_ref()?.tile(area.x,area.y,area.w,area.h).ok()?,
+            (2,Some(c))=>c.inspection[1].as_ref()?.tile(area.x,area.y,area.w,area.h).ok()?,
+            _=>image::imageops::crop_imm(img,area.x,area.y,area.w,area.h).to_image(),
+        };
+        Some(PreviewTile{view,rect:area,surface:surface_from_rgb(&data).ok()?})
     }
     fn update_live_preview(&self){
         if !self.scanning.get(){return;}
@@ -986,7 +1141,25 @@ impl Ui {
         };
         if let (Some(r),Some(surface),Some(img))=(v.regions.first(),surface,v.image.as_ref()){
             let crop=r.with_trim(self.trim_for_dpi(v.dpi),img.width(),img.height());
-            draw_photo(cr,w,h,surface,img.dimensions(),&crop);
+            let g=PhotoGeometry::new(w,h,&crop);let viewport=self.viewport.get().clamp(g);
+            let density=(surface.width() as f64/img.width() as f64).min(surface.height() as f64/img.height() as f64);
+            // Switch to the actual pixel data when the overview becomes
+            // under-resolved. Bound temporary allocations even at large
+            // screen sizes; further zooming always reduces the tile area.
+            if density<0.999&&viewport.zoom*g.fit>density*1.10{
+                if let Some(rect)=visible_source(g,viewport,&crop,img.dimensions()).filter(|r|r.area()<=MAX_TILE_PIXELS){
+                    let cached=self.preview_tile.borrow().as_ref().is_some_and(|t|t.view==active&&t.rect.contains(rect));
+                    if !cached{
+                        self.preview_tile.replace(self.high_res_tile(active,rect,img,compare.as_ref()));
+                    }
+                    if let Some(t)=self.preview_tile.borrow().as_ref(){
+                        if t.view==active&&t.rect.contains(rect){
+                            draw_photo_view(cr,w,h,&t.surface,t.rect,&crop,viewport);return;
+                        }
+                    }
+                }
+            }
+            draw_photo_view(cr,w,h,surface,SourceRect::full(img.dimensions()),&crop,viewport);
         }else{
             cr.set_source_rgb(0.83,0.84,0.85);cr.set_font_size(17.);
             let msg=if v.image.is_some(){"Kein Foto erkannt – erneut scannen"}else{"Scanner auswählen und scannen"};
@@ -1001,6 +1174,10 @@ impl Ui {
         click!(export_button,|u:&Rc<Ui>|u.export());
         click!(cancel_button,|u:&Rc<Ui>|u.cancel_operation());
         click!(compare_detail,|u:&Rc<Ui>|u.show_comparison_detail());
+        click!(zoom_in,|u:&Rc<Ui>|u.zoom_by(1.25,None));
+        click!(zoom_out,|u:&Rc<Ui>|u.zoom_by(1./1.25,None));
+        click!(zoom_fit,|u:&Rc<Ui>|u.zoom_reset(false));
+        click!(zoom_native,|u:&Rc<Ui>|u.zoom_reset(true));
         for button in &self.compare_buttons{
             let canvas=self.canvas.clone();
             button.connect_toggled(move|b|{if b.is_active(){canvas.queue_draw();}});
@@ -1013,7 +1190,7 @@ impl Ui {
                 }
             }
         });
-        let u=self.clone();self.trim.connect_value_changed(move|_|u.canvas.queue_draw());
+        let u=self.clone();self.trim.connect_value_changed(move|_|{u.update_zoom_controls();u.canvas.queue_draw();});
         let u=self.clone();self.format.connect_changed(move|_|u.controls());
         let u=self.clone();self.resolution.connect_changed(move|_|{
             if !u.changing_scan_resolution.get(){
@@ -1036,6 +1213,28 @@ impl Ui {
         self.date.add_controller(focus);
         let u=self.clone();self.device.connect_changed(move|_|{if !u.busy.get(){u.request_resolutions();}});
         let u=self.clone();self.canvas.set_draw_func(move|_,cr,w,h|u.draw(cr,w,h));
+        let u=self.clone();self.canvas.connect_resize(move|_,_,_|u.update_zoom_controls());
+        let motion=gtk::EventControllerMotion::new();
+        let u=self.clone();motion.connect_motion(move|_,x,y|u.mouse_position.set(Some((x,y))));
+        let u=self.clone();motion.connect_leave(move|_|u.mouse_position.set(None));
+        self.canvas.add_controller(motion);
+        let wheel=gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let u=self.clone();wheel.connect_scroll(move|_,_,dy|{
+            if u.viewport_geometry().is_none(){return glib::Propagation::Proceed;}
+            if dy.is_finite()&&dy!=0.{u.zoom_by(1.25_f64.powf(-dy.clamp(-4.,4.)),u.mouse_position.get());}
+            glib::Propagation::Stop
+        });self.canvas.add_controller(wheel);
+        let drag=gtk::GestureDrag::new();drag.set_button(1);
+        let u=self.clone();drag.connect_drag_begin(move|_,_,_|{
+            if let Some(g)=u.viewport_geometry(){u.drag_start.set(Some(u.viewport.get().clamp(g)));u.update_zoom_controls();}
+        });
+        let u=self.clone();drag.connect_drag_update(move|_,dx,dy|{
+            if let (Some(start),Some(g))=(u.drag_start.get(),u.viewport_geometry()){
+                u.viewport.set(start.dragged(g,dx,dy));u.update_zoom_controls();u.canvas.queue_draw();
+            }
+        });
+        let u=self.clone();drag.connect_drag_end(move|_,_,_|{u.drag_start.set(None);u.update_zoom_controls();});
+        self.canvas.add_controller(drag);
         let u=self.clone();self.window.connect_close_request(move|_|{
             if u.busy.get(){u.status.set_text("Bitte zuerst den laufenden Vorgang abbrechen oder abschließen.");glib::Propagation::Stop}
             else{u.trim.update();let _=u.normalize_date();u.save_settings();glib::Propagation::Proceed}
@@ -1063,6 +1262,48 @@ fn main() {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    #[test]
+    fn viewport_zoom_anchor_pan_limits_and_fit(){
+        let r=Region::from_rect(0.,0.,800.,400.);
+        let g=PhotoGeometry::new(400,300,&r);
+        let old=PhotoViewport::default();let point=(280.,130.);
+        let new=old.zoom_to(g,3.,point);
+        let x0=old.x+(point.0-g.w/2.)/(old.zoom*g.fit);
+        let x1=new.x+(point.0-g.w/2.)/(new.zoom*g.fit);
+        assert!((x0-x1).abs()<1e-8);
+        let y0=old.y+(point.1-g.h/2.)/(old.zoom*g.fit);
+        let y1=new.y+(point.1-g.h/2.)/(new.zoom*g.fit);
+        assert!((y0-y1).abs()<1e-8);
+        let dragged=new.dragged(g,1e6,-1e6);
+        assert!((dragged.x+(g.ow-g.w/(new.zoom*g.fit))/2.).abs()<1e-7);
+        assert!((dragged.y-(g.oh-g.h/(new.zoom*g.fit))/2.).abs()<1e-7);
+        assert_eq!(dragged.zoom_to(g,1.,point),PhotoViewport::default());
+        let visible=visible_source(g,new,&r,(800,400)).unwrap();
+        assert!(SourceRect::full((800,400)).contains(visible));
+        assert!(visible.w<800&&visible.h<400);
+    }
+    #[test]
+    fn viewport_tiles_match_whole_scan_at_zoom_and_rotation(){
+        let img=RgbImage::from_fn(160,120,|x,y|image::Rgb([x as u8,y as u8,(x+y) as u8]));
+        let mut r=Region::from_rect(10.,10.,140.,110.);
+        r.angle=0.07;r.turns=1;
+        let g=PhotoGeometry::new(80,70,&r);
+        let viewport=PhotoViewport{zoom:4.,x:4.,y:-6.}.clamp(g);
+        let rect=visible_source(g,viewport,&r,img.dimensions()).unwrap();
+        let tile=image::imageops::crop_imm(&img,rect.x,rect.y,rect.w,rect.h).to_image();
+        let full=surface_from_rgb(&img).unwrap();let patch=surface_from_rgb(&tile).unwrap();
+        let render=|surface:&cairo::ImageSurface,source:SourceRect|{
+            let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,80,70).unwrap();
+            let cr=cairo::Context::new(&target).unwrap();
+            draw_photo_view(&cr,80,70,surface,source,&r,viewport);drop(cr);
+            let data=target.data().unwrap().to_vec();data
+        };
+        let full=render(&full,SourceRect::full(img.dimensions()));let zoomed=render(&patch,rect);
+        // Compare colour at the centre, away from antialiased crop edges.
+        let offset=(35*80+40)*4;
+        assert!(full[offset..offset+4].iter().zip(&zoomed[offset..offset+4]).all(|(a,b)|a.abs_diff(*b)<=1));
+        assert!(rect.area()<160*120);
+    }
     #[test]
     #[ignore="requires a graphical display (CI runs this test under Xvfb)"]
     fn gui_controls_date_and_resolution() {
@@ -1266,7 +1507,7 @@ mod ui_tests {
             (dust::Spot{left:23,top:24,right:23,bottom:24},vec![(24*32+23,[80,90,100],[44,55,66])]),
         ]);
         ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:2,spots:2,details},[
-            RgbImage::from_pixel(32,32,image::Rgb([120,130,140])),RgbImage::from_pixel(32,32,image::Rgb([150,160,170]))]));
+            RgbImage::from_pixel(32,32,image::Rgb([120,130,140])),RgbImage::from_pixel(32,32,image::Rgb([150,160,170]))],[None,None]));
         assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
         // The Xvfb test does not present this window. Check the widget's
         // own visibility property rather than effective ancestor visibility.
@@ -1290,9 +1531,11 @@ mod ui_tests {
         // Each original view uses the same geometry, but selecting one
         // never changes which high-resolution image is saved.
         assert!(ui.compare_buttons[3].is_active());
+        let zoom=PhotoViewport{zoom:2.,x:0.,y:0.};ui.viewport.set(zoom);
         for (i,expected) in [0x00505a64u32,0x0078828c,0x0096a0aa].into_iter().enumerate(){
             ui.compare_buttons[i].set_active(true);
             assert!(ui.compare_buttons[i].is_active());
+            assert_eq!(ui.viewport.get(),zoom);
             assert_eq!(ui.compare_buttons.iter().filter(|b|b.is_active()).count(),1);
             let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
             let cr=cairo::Context::new(&target).unwrap();ui.draw(&cr,200,200);drop(cr);

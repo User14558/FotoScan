@@ -2,7 +2,7 @@
 //! edges in the original scanner image; only confirmed defects are replaced.
 use crate::photos::Region;
 use image::{Rgb,RgbImage,imageops::FilterType};
-use std::{collections::VecDeque,sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use std::{collections::VecDeque,fs::File,io::Write,os::unix::fs::FileExt,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 
 pub const MAX_PIXELS:u64=160_000_000;
 pub const MAX_PHOTOS:usize=12;
@@ -99,6 +99,21 @@ impl Details{
             let p=self.changes[i];img.put_pixel(p.index%w,p.index/w,Rgb(if active{p.after}else{p.before}));
         }
         self.enabled[index]=active;Some(active)
+    }
+    // Recover the unmodified first scan at full resolution without
+    // retaining a second in-memory copy of the complete image.
+    pub fn original_tile(&self,corrected:&RgbImage,left:u32,top:u32,w:u32,h:u32)->RgbImage{
+        let mut tile=image::imageops::crop_imm(corrected,left,top,w,h).to_image();
+        let stride=corrected.width();
+        for row in 0..h{
+            let start=(top+row)*stride+left;let end=start+w;
+            let i=self.changes.partition_point(|p|p.index<start);
+            for change in &self.changes[i..]{
+                if change.index>=end{break;}
+                tile.put_pixel(change.index-start,row,Rgb(change.before));
+            }
+        }
+        tile
     }
     pub fn patch(&self,corrected:&RgbImage,index:usize)->Option<DetailPatch>{
         let spot=*self.spots.get(index)?;
@@ -319,8 +334,70 @@ fn aligned(img:&RgbImage,m:&Match,u:f32,v:f32)->Option<[f32;3]>{
     let (x,y)=m.map.map(u,v);
     sample(img,x,y).map(|p|std::array::from_fn(|k|(p[k]+m.offset[k]).clamp(0.,255.)))
 }
+/// Anonymous lossless backing storage for an original comparison scan.
+    /// Automatic cleanup on drop; nothing is written to the output folder.
+    pub struct InspectionSource{
+        file:File,width:u32,height:u32,reference:Region,map:Affine,
+    }
+    impl InspectionSource{
+        pub fn new(reference:&Frame,target:&Registered,cancel:&AtomicBool)->Result<Self,String>{
+            let r=reference.regions.first().ok_or("Referenzfoto fehlt.")?.clone();
+            let m=target.matches.first().ok_or("Fotozuordnung fehlt.")?;
+            // Arch-based systems may mount /tmp in RAM. Prefer the user
+            // cache directory so large original scans can actually spill to disk.
+            let cache=std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).filter(|p|p.is_absolute())
+                .or_else(||std::env::var_os("HOME").map(|p|std::path::PathBuf::from(p).join(".cache")));
+            let mut file=if let Some(cache)=cache{
+                let dir=cache.join("FotoScan");std::fs::create_dir_all(&dir).map_err(|e|format!("Vergleichsscan: {e}"))?;
+                tempfile::tempfile_in(dir)
+            }else{tempfile::tempfile()}.map_err(|e|format!("Vergleichsscan: {e}"))?;
+            for chunk in target.image.as_raw().chunks(4*1024*1024){
+                check_cancel(cancel)?;
+                file.write_all(chunk).map_err(|e|format!("Vergleichsscan: {e}"))?;
+            }
+            Ok(Self{file,width:target.image.width(),height:target.image.height(),reference:r,map:m.map})
+        }
+        // Map first-scan coordinates into the actual original comparison
+        // scan, including any independently measured rotation and scale.
+        fn map_pixel(&self,x:f32,y:f32)->(f32,f32){
+            let r=&self.reference;let (s,c)=r.angle.sin_cos();
+            let (dx,dy)=(x-r.cx,y-r.cy);
+            self.map.map((c*dx+s*dy)*2./r.width,(-s*dx+c*dy)*2./r.height)
+        }
+        pub fn tile(&self,left:u32,top:u32,w:u32,h:u32)->Result<RgbImage,String>{
+            if w==0||h==0{return Err("Leerer Vorschauausschnitt.".into());}
+            let corners=[(left as f32,top as f32),((left+w) as f32,top as f32),
+                (left as f32,(top+h) as f32),((left+w) as f32,(top+h) as f32)]
+                .map(|(x,y)|self.map_pixel(x,y));
+            let x0=(corners.iter().map(|p|p.0).fold(f32::INFINITY,f32::min).floor()-2.).clamp(0.,self.width as f32) as u32;
+            let y0=(corners.iter().map(|p|p.1).fold(f32::INFINITY,f32::min).floor()-2.).clamp(0.,self.height as f32) as u32;
+            let x1=(corners.iter().map(|p|p.0).fold(f32::NEG_INFINITY,f32::max).ceil()+2.).clamp(0.,self.width as f32) as u32;
+            let y1=(corners.iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max).ceil()+2.).clamp(0.,self.height as f32) as u32;
+            let mut output=RgbImage::from_pixel(w,h,Rgb([255;3]));
+            if x1<=x0||y1<=y0{return Ok(output);}
+            let (tw,th)=(x1-x0,y1-y0);
+            let len=tw as usize*th as usize*3;
+            // Do not allow pathological affine mappings to allocate a
+            // complete scan during a high-resolution canvas redraw.
+            if len>96_000_000{return Err("Vergleichsausschnitt zu groß.".into());}
+            let mut raw=vec![0u8;len];let stride=tw as usize*3;
+            for y in 0..th{
+                let i=y as usize*stride;
+                let offset=((y0+y) as u64*self.width as u64+x0 as u64)*3;
+                self.file.read_exact_at(&mut raw[i..i+stride],offset).map_err(|e|e.to_string())?;
+            }
+            let tile=RgbImage::from_raw(tw,th,raw).ok_or("Vergleichsausschnitt konnte nicht gelesen werden.")?;
+            for y in 0..h{for x in 0..w{
+                let (sx,sy)=self.map_pixel((left+x) as f32+0.5,(top+y) as f32+0.5);
+                if let Some(rgb)=sample(&tile,sx-x0 as f32,sy-y0 as f32){
+                    output.put_pixel(x,y,Rgb(rgb.map(|v|v.round().clamp(0.,255.) as u8)));
+                }
+            }}
+            Ok(output)
+        }
+    }
 /// Small inspection preview in exactly the first scan's coordinate system.
-    /// No high-resolution copy of the other scan is retained by the UI.
+    /// The optional original-resolution inspection source is disk-backed.
     pub fn aligned_preview(reference:&Frame,target:&Registered,cancel:&AtomicBool)->Result<RgbImage,String>{
         let r=reference.regions.first().ok_or("Referenzfoto fehlt.")?;
         let m=target.matches.first().ok_or("Fotozuordnung fehlt.")?;
@@ -798,6 +875,19 @@ mod tests{
         assert_eq!(preview.dimensions(),first.image.dimensions());
         assert_eq!(preview.get_pixel(100,105).0,photo(70,65).0);
         assert_eq!(preview.get_pixel(120,130).0,first.image.get_pixel(120,130).0);
+    }
+    #[test]
+    fn disk_backed_comparison_tiles_are_aligned_at_native_resolution(){
+        let first=frame(30,40,(70,65));
+        let target=frame(68,45,(25,20));
+        let registered=direct_match(&target.image,&target.regions[0],0.);
+        let disk=InspectionSource::new(&first,&registered,&AtomicBool::new(false)).unwrap();
+        let tile=disk.tile(98,103,10,10).unwrap();
+        assert_eq!(tile.dimensions(),(10,10));
+        assert_eq!(tile.get_pixel(2,2).0,photo(70,65).0);
+        let edge=disk.tile(350,0,10,10).unwrap();
+        // Missing target pixels are rendered white, never repeated.
+        assert_eq!(edge.get_pixel(0,0).0,[255;3]);
     }
     #[test]
     fn stationary_and_ambiguous_scans_are_rejected(){

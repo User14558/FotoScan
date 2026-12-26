@@ -24,7 +24,7 @@ enum Message {
     Loaded(Arc<RgbImage>, Vec<Region>, Option<u32>, Option<scanner::ScanInfo>),
     DustFirst(dust::Frame,u32,scanner::ScanInfo),
     DustSecond(dust::Registered),
-    DustFinished(dust::Outcome),
+    DustFinished(dust::Outcome,[RgbImage;2]),
     Status(String),
     Progress(f64),
     Done(String),
@@ -39,7 +39,9 @@ struct DustSeries {
 }
 struct Comparison {
     original:cairo::ImageSurface,
-    details:Rc<dust::Details>,
+    second:cairo::ImageSurface,
+    third:cairo::ImageSurface,
+    details:dust::Details,
     position:Rc<Cell<usize>>,
 }
 struct DetailDialog{
@@ -50,6 +52,8 @@ struct DetailDialog{
     next:gtk::Button,
     #[cfg(test)]
     counter:gtk::Label,
+    #[cfg(test)]
+    toggle:gtk::Button,
 }
 struct DetailSurfaces{
     before:cairo::ImageSurface,
@@ -116,13 +120,13 @@ struct Ui {
     scanner_cache:RefCell<ScannerCache>,
     scan:gtk::Button,
     scan_mode:gtk::ComboBoxText,
-    compare:gtk::ToggleButton,
+    comparison_caption:gtk::Label,
+    compare:gtk::ComboBoxText,
     compare_detail:gtk::Button,
     dust_series:RefCell<Option<DustSeries>>,
     comparison:RefCell<Option<Comparison>>,
     cancel_button:gtk::Button,
     rotation:gtk::ComboBoxText,
-    angle:gtk::SpinButton,
     trim_label:gtk::Label,
     trim:gtk::SpinButton,
     count:gtk::Label,
@@ -142,7 +146,6 @@ struct Ui {
     scanning:Cell<bool>,
     live_frame:Arc<Mutex<Option<RgbImage>>>,
     live_surface:RefCell<Option<cairo::ImageSurface>>,
-    changing_angle:Cell<bool>,
     changing_rotation:Cell<bool>,
     trim_in_pixels:Cell<bool>,
     saved_margin_mm:Cell<f64>,
@@ -269,8 +272,8 @@ impl Ui {
         left.append(&canvas);
         let caption=label("Das oberste Foto wird automatisch erkannt.");
         caption.add_css_class("dim-label");caption.set_wrap(true);caption.set_hexpand(true);
-        let compare=gtk::ToggleButton::with_label("Original anzeigen");
-        compare.set_tooltip_text(Some("Vergleicht die Vorschau mit dem unbereinigten ersten Scan. Gespeichert wird immer das korrigierte Bild."));
+        let compare=combo(&[("1","Scan 1"),("2","Scan 2"),("3","Scan 3"),("corrected","Verbessertes Bild")],"corrected");
+        compare.set_tooltip_text(Some("Alle drei ausgerichteten Originalscans und das verbesserte Bild vergleichen. Gespeichert wird immer das verbesserte Bild."));
         compare.set_visible(false);
         let compare_detail=button("Korrekturdetail");
         compare_detail.set_tooltip_text(Some("Alle Korrekturstellen mit Vorher/Nachher-Ausschnitten durchblättern"));
@@ -284,13 +287,9 @@ impl Ui {
         scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
         row(&sidebar,"Scanmodus",&scan_mode);
         let count=label("Kein Foto erkannt");count.add_css_class("title-3");sidebar.append(&count);
-        let angle=gtk::SpinButton::with_range(-90.,90.,0.01);angle.set_digits(2);
-        angle.set_width_chars(6);angle.set_max_width_chars(6);style_spin_buttons(&angle);
-        angle.set_tooltip_text(Some("Neigung des erkannten Fotos in Grad"));
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
         let rotation=combo(&[("0","0°"),("1","90°"),("2","180°"),("3","270°")],"0");
         rotation.set_tooltip_text(Some("Absolute Drehung des Fotos im Uhrzeigersinn"));
-        turns.append(&label("Neigung"));turns.append(&angle);
         turns.append(&label("Drehung"));turns.append(&rotation);sidebar.append(&turns);
         let trim_row=gtk::Box::new(gtk::Orientation::Horizontal,6);
         let trim_label=label("Zusätzlicher Rand (mm)");trim_label.set_width_chars(17);
@@ -335,10 +334,10 @@ impl Ui {
         root.append(&progress);root.append(&status);
         let (tx,rx)=mpsc::channel();
         let ui=Rc::new(Self {
-            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
-            rotation,angle,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
+            window,canvas,device,refresh,resolution,scan_geometry:Cell::new(None),geometry_ready:Cell::new(false),scanner_cache:RefCell::new(scanner_cache),scan,scan_mode,comparison_caption:caption,compare,compare_detail,dust_series:RefCell::new(None),comparison:RefCell::new(None),cancel_button,
+            rotation,trim_label,trim,count,folder,browse,format,quality:qualities,quality_row,storage_resolution,prefix,date,export_button,
             status,progress,view:Rc::new(RefCell::new(View::default())),busy:Cell::new(false),scanning:Cell::new(false),live_frame:Arc::new(Mutex::new(None)),live_surface:RefCell::new(None),
-            changing_angle:Cell::new(false),changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
+            changing_rotation:Cell::new(false),trim_in_pixels:Cell::new(false),saved_margin_mm:Cell::new(trim_mm),saved_margin_px:Cell::new(trim_px),changing_storage_resolution:Cell::new(false),storage_limit:Cell::new(None),
             preferred_output_dpi:Cell::new(preferred_output_dpi),preferred_scan_dpi:Cell::new(configured_scan_dpi),changing_scan_resolution:Cell::new(false),saved_date:RefCell::new(saved_date),cancel:Arc::new(AtomicBool::new(false)),tx,
             saved_device:RefCell::new(cfg.device),
             devices:RefCell::new(Vec::new()),
@@ -530,8 +529,9 @@ impl Ui {
         let step=self.dust_series.borrow().as_ref().map(|series|if series.second.is_some(){"Scan 3/3"}else{"Scan 2/3"});
         self.scan.set_label(step.unwrap_or(if self.scan_mode.active_id().as_deref()==Some("triple"){"Scan 1/3"}else{"Scannen"}));
         self.rotation.set_sensitive(editable&&selected.is_some());
-        self.angle.set_sensitive(editable&&selected.is_some());
-        self.compare.set_visible(self.comparison.borrow().is_some());
+        let compared=self.comparison.borrow().is_some();
+        self.comparison_caption.set_text(if compared{"Bildansicht"}else{"Das oberste Foto wird automatisch erkannt."});
+        self.compare.set_visible(compared);
         self.compare.set_sensitive(editable);
         self.compare_detail.set_visible(self.comparison.borrow().as_ref().is_some_and(|c|!c.details.is_empty()));
         self.compare_detail.set_sensitive(editable);
@@ -543,9 +543,6 @@ impl Ui {
         self.storage_resolution.set_sensitive(!busy&&self.storage_limit.get().is_some());
         self.date.set_sensitive(!busy);self.export_button.set_sensitive(editable&&n>0);
         self.count.set_text(if n==1{"Foto erkannt"}else{"Kein Foto erkannt"});
-        self.changing_angle.set(true);
-        self.angle.set_value(selected.as_ref().map(|r|r.angle.to_degrees() as f64).unwrap_or(0.));
-        self.changing_angle.set(false);
         self.changing_rotation.set(true);
         self.rotation.set_active_id(Some(&selected.as_ref().map(|r|r.turns%4).unwrap_or(0).to_string()));
         self.changing_rotation.set(false);
@@ -573,7 +570,7 @@ impl Ui {
         });
     }
     fn clear_comparison(&self){
-        self.comparison.borrow_mut().take();self.compare.set_active(false);
+        self.comparison.borrow_mut().take();self.compare.set_active_id(Some("corrected"));
     }
     fn cancel_operation(&self){
         if self.busy.get(){
@@ -588,17 +585,16 @@ impl Ui {
         self.progress.set_fraction((step-1) as f64/3.);
         self.progress.set_text(Some(&format!("{}/3 Scans",step-1)));
     }
-    fn show_comparison_detail(&self){
+    fn show_comparison_detail(self:&Rc<Self>){
         if let Some(dialog)=self.comparison_dialog(){dialog.window.present();}
     }
-    fn comparison_dialog(&self)->Option<DetailDialog>{
-        let (details,position)={
+    fn comparison_dialog(self:&Rc<Self>)->Option<DetailDialog>{
+        let (n,position)={
             let compare=self.comparison.borrow();
             let c=compare.as_ref()?;
-            (c.details.clone(),c.position.clone())
+            (c.details.len(),c.position.clone())
         };
-        let corrected=self.view.borrow().image.clone()?;
-        let n=details.len();
+        let (width,height)=self.view.borrow().image.as_ref()?.dimensions();
         if n==0{return None;}
         let dialog=gtk::Window::builder().title("Staubentfernung – Korrekturdetails")
             .transient_for(&self.window).modal(true).resizable(false).build();
@@ -610,8 +606,8 @@ impl Ui {
             let col=gtk::Box::new(gtk::Orientation::Vertical,6);
             col.append(&label(name));
             let area=gtk::DrawingArea::new();
-            area.set_content_width(160.min(corrected.width()) as i32*2);
-            area.set_content_height(160.min(corrected.height()) as i32*2);
+            area.set_content_width(160.min(width) as i32*2);
+            area.set_content_height(160.min(height) as i32*2);
             let current=state.clone();
             area.set_draw_func(move|_,cr,_,_|{
                 if let Some(detail)=current.borrow().as_ref(){
@@ -633,27 +629,68 @@ impl Ui {
         let next=button("Weiter →");
         navigation.append(&previous);navigation.append(&counter);navigation.append(&next);
         root.append(&navigation);
+        let actions=gtk::Box::new(gtk::Orientation::Horizontal,8);
+        let toggle=button("Korrektur deaktivieren");
+        let remaining=label("");remaining.set_hexpand(true);remaining.set_xalign(0.);
+        actions.append(&remaining);actions.append(&toggle);root.append(&actions);
         dialog.set_child(Some(&root));
 
         // Weak widget references avoid a signal-handler cycle that could
         // otherwise keep the entire corrected scan alive after closing.
-        let (pw,nw,cw)=(previous.downgrade(),next.downgrade(),counter.downgrade());
+        let (pw,nw,cw,tw,rw)=(previous.downgrade(),next.downgrade(),counter.downgrade(),toggle.downgrade(),remaining.downgrade());
         let aw:Vec<_>=areas.iter().map(|area|area.downgrade()).collect();
         let current=position.clone();
+        let weak=Rc::downgrade(self);
         let render=Rc::new(move|index:usize|{
             let index=index.min(n-1);
             current.set(index);
-            let surfaces=details.patch(&corrected,index).and_then(|patch|{
+            let Some(ui)=weak.upgrade()else{return;};
+            let view=ui.view.borrow();let comparison=ui.comparison.borrow();
+            let (Some(img),Some(c))=(view.image.as_ref(),comparison.as_ref())else{return;};
+            let surfaces=c.details.patch(img,index).and_then(|patch|{
                 Some(DetailSurfaces{before:surface_from_rgb(&patch.before).ok()?,after:surface_from_rgb(&patch.after).ok()?,mark:patch.mark})
             });
             let success=surfaces.is_some();
             state.replace(surfaces);
             if let Some(p)=pw.upgrade(){p.set_sensitive(index>0);}
             if let Some(next)=nw.upgrade(){next.set_sensitive(index+1<n);}
-            if let Some(c)=cw.upgrade(){
-                c.set_text(&format!("{} von {}{}",index+1,n,if success{""}else{" – Detail nicht verfügbar"}));
+            if let Some(counter)=cw.upgrade(){
+                counter.set_text(&format!("{} von {}{}",index+1,n,if success{""}else{" – Detail nicht verfügbar"}));
+            }
+            if let Some(toggle)=tw.upgrade(){
+                toggle.set_sensitive(success);
+                toggle.set_label(if c.details.enabled(index){"Korrektur deaktivieren"}else{"Korrektur aktivieren"});
+            }
+            if let Some(status)=rw.upgrade(){
+                status.set_text(&format!("{} von {} Korrekturen aktiv",c.details.active_count(),n));
             }
             for area in &aw{if let Some(area)=area.upgrade(){area.queue_draw();}}
+        });
+        let dirty=Rc::new(Cell::new(false));
+        let changed=dirty.clone();let weak=Rc::downgrade(self);
+        let show=render.clone();let p=position.clone();
+        toggle.connect_clicked(move|_|{
+            let Some(ui)=weak.upgrade()else{return;};
+            {
+                let mut view=ui.view.borrow_mut();let mut comparison=ui.comparison.borrow_mut();
+                let (Some(img),Some(c))=(view.image.as_mut(),comparison.as_mut())else{return;};
+                if c.details.toggle(Arc::make_mut(img),p.get()).is_none(){return;}
+                ui.status.set_text(&format!("Dreifachscan: {} Korrekturstellen aktiv, {} Pixel ersetzt.",c.details.active_count(),c.details.active_pixels()));
+            }
+            changed.set(true);show(p.get());
+        });
+        // The modal dialog renders the raw changed pixels immediately.
+        // Rebuild the large overview just once when the dialog is closed.
+        let weak=Rc::downgrade(self);
+        dialog.connect_close_request(move|_|{
+            if dirty.get(){
+                if let Some(ui)=weak.upgrade(){
+                    let preview=ui.view.borrow().image.as_ref().and_then(|img|preview_surface(img).ok());
+                    if let Some(preview)=preview{ui.view.borrow_mut().preview=Some(preview);}
+                    ui.canvas.queue_draw();
+                }
+            }
+            glib::Propagation::Proceed
         });
         let show=render.clone();let p=position.clone();
         previous.connect_clicked(move|_|{if p.get()>0{show(p.get()-1);}});
@@ -669,7 +706,7 @@ impl Ui {
         });
         dialog.add_controller(controller);
         render(position.get());
-        Some(DetailDialog{window:dialog,#[cfg(test)]previous,#[cfg(test)]next,#[cfg(test)]counter})
+        Some(DetailDialog{window:dialog,#[cfg(test)]previous,#[cfg(test)]next,#[cfg(test)]counter,#[cfg(test)]toggle})
     }
     fn scan(self:&Rc<Self>) {
         if self.busy.get(){return;}
@@ -730,9 +767,15 @@ impl Ui {
                                 Ok(registered)=>if let Some(second)=series.second.as_ref(){
                                     let _=tx.send(Message::Status("Staubstellen werden verglichen und korrigiert …".into()));
                                     match dust::correct(&series.reference,second,&registered,dpi,&cancel,|p|{
-                                        let _=tx.send(Message::Progress(0.94+p*0.06));
+                                        let _=tx.send(Message::Progress(0.94+p*0.045));
                                     }){
-                                        Ok(outcome)=>Message::DustFinished(outcome),
+                                        Ok(outcome)=>{
+                                            let _=tx.send(Message::Status("Scanansichten werden ausgerichtet …".into()));
+                                            match dust::aligned_preview(&series.reference,second,&cancel).and_then(|a|
+                                                dust::aligned_preview(&series.reference,&registered,&cancel).map(|b|[a,b])){
+                                                Ok(previews)=>Message::DustFinished(outcome,previews),Err(e)=>Message::Error(e)
+                                            }
+                                        },
                                         Err(e)=>Message::Error(e),
                                     }
                                 }else{Message::DustSecond(registered)},
@@ -867,18 +910,21 @@ impl Ui {
                 if let Some(series)=self.dust_series.borrow_mut().as_mut(){series.second=Some(frame);}
                 self.wait_for_dust_scan(3);
             },
-            Message::DustFinished(outcome)=>{
-                // Keep the first scan until the corrected preview is ready.
-                match preview_surface(&outcome.image){
+            Message::DustFinished(outcome,[second,third])=>{
+                // Retain only the screen-size aligned views of the second
+                // and third scans. The full corrected first scan is exported.
+                let surfaces=preview_surface(&outcome.image).and_then(|corrected|
+                    surface_from_rgb(&second).and_then(|second|surface_from_rgb(&third).map(|third|(corrected,second,third))));
+                match surfaces{
                     Err(e)=>self.end(&e,false),
-                    Ok(surface)=>{
+                    Ok((surface,second,third))=>{
                         let series=self.dust_series.borrow_mut().take();
                         if let Some(series)=series{
                             let original=self.view.borrow_mut().preview.take();
-                            self.comparison.replace(original.map(|original|Comparison{original,details:Rc::new(outcome.details),position:Rc::new(Cell::new(0))}));
-                            self.compare.set_active(false);
+                            self.comparison.replace(original.map(|original|Comparison{original,second,third,details:outcome.details,position:Rc::new(Cell::new(0))}));
+                            self.compare.set_active_id(Some("corrected"));
                             *self.view.borrow_mut()=View{image:Some(Arc::new(outcome.image)),preview:Some(surface),regions:series.reference.regions,dpi:Some(series.dpi),scan_info:Some(series.info)};
-                            self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Vorher/Nachher prüfen.",outcome.spots,outcome.pixels),true);
+                            self.end(&format!("Dreifachscan fertig: {} Korrekturstellen, {} Pixel ersetzt. Bildansichten und Korrekturdetails prüfen.",outcome.spots,outcome.pixels),true);
                         }else{self.end("Dreifachscan: Referenz fehlt.",false);}
                     }
                 }
@@ -924,7 +970,12 @@ impl Ui {
         }
         let v=self.view.borrow();
         let compare=self.comparison.borrow();
-        let surface=if self.compare.is_active(){compare.as_ref().map(|c|&c.original).or(v.preview.as_ref())}else{v.preview.as_ref()};
+        let surface=match (compare.as_ref(),self.compare.active_id().as_deref()){
+            (Some(c),Some("1"))=>Some(&c.original),
+            (Some(c),Some("2"))=>Some(&c.second),
+            (Some(c),Some("3"))=>Some(&c.third),
+            _=>v.preview.as_ref(),
+        };
         if let (Some(r),Some(surface),Some(img))=(v.regions.first(),surface,v.image.as_ref()){
             let crop=r.with_trim(self.trim_for_dpi(v.dpi),img.width(),img.height());
             draw_photo(cr,w,h,surface,img.dimensions(),&crop);
@@ -942,14 +993,8 @@ impl Ui {
         click!(export_button,|u:&Rc<Ui>|u.export());
         click!(cancel_button,|u:&Rc<Ui>|u.cancel_operation());
         click!(compare_detail,|u:&Rc<Ui>|u.show_comparison_detail());
-        let u=self.clone();self.compare.connect_toggled(move|button|{
-            button.set_label(if button.is_active(){"Korrigiert anzeigen"}else{"Original anzeigen"});
-            u.canvas.queue_draw();
-        });
+        let u=self.clone();self.compare.connect_changed(move|_|u.canvas.queue_draw());
         let u=self.clone();self.scan_mode.connect_changed(move|_|u.controls());
-        let u=self.clone();self.angle.connect_value_changed(move|a|{
-            if !u.changing_angle.get(){u.selected_action(|r|r.angle=(a.value() as f32).to_radians());}
-        });
         let u=self.clone();self.rotation.connect_changed(move|rotation|{
             if !u.changing_rotation.get(){
                 if let Some(turns)=rotation.active_id().and_then(|s|s.parse::<u8>().ok()){
@@ -1074,16 +1119,6 @@ mod ui_tests {
         assert_eq!(ui.trim.adjustment().upper(),5.);
         assert_eq!(ui.trim.digits(),1);
         assert!((ui.trim.adjustment().step_increment()-0.1).abs()<0.0001);
-        let angle_buttons=spin_buttons(&ui.angle);
-        assert_eq!(angle_buttons.len(),2);
-        ui.angle.set_sensitive(true);
-        ui.angle.set_value(-90.);
-        for (button,plus) in &angle_buttons{assert_eq!(button.is_sensitive(),*plus);}
-        ui.angle.set_value(90.);
-        for (button,plus) in &angle_buttons{assert_eq!(button.is_sensitive(),!*plus);}
-        ui.angle.set_value(0.);
-        for (button,_) in &angle_buttons{assert!(button.is_sensitive());}
-        ui.angle.set_sensitive(false);
         let buttons=spin_buttons(&ui.trim);
         assert_eq!(buttons.len(),2);
         for (button,plus) in &buttons{
@@ -1193,11 +1228,12 @@ mod ui_tests {
         let mut corrected=(*first.image).clone();
         corrected.put_pixel(16,16,image::Rgb([11,22,33]));
         corrected.put_pixel(23,24,image::Rgb([44,55,66]));
-        let details=dust::Details::new(vec![
-            dust::Spot{left:16,top:16,right:16,bottom:16},
-            dust::Spot{left:23,top:24,right:23,bottom:24},
-        ],vec![(16*32+16,[80,90,100]),(24*32+23,[80,90,100])]);
-        ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:2,spots:2,details}));
+        let details=dust::Details::from_groups(vec![
+            (dust::Spot{left:16,top:16,right:16,bottom:16},vec![(16*32+16,[80,90,100],[11,22,33])]),
+            (dust::Spot{left:23,top:24,right:23,bottom:24},vec![(24*32+23,[80,90,100],[44,55,66])]),
+        ]);
+        ui.receive(Message::DustFinished(dust::Outcome{image:corrected,pixels:2,spots:2,details},[
+            RgbImage::from_pixel(32,32,image::Rgb([120,130,140])),RgbImage::from_pixel(32,32,image::Rgb([150,160,170]))]));
         assert!(ui.dust_series.borrow().is_none());assert!(ui.export_button.is_sensitive());
         // The Xvfb test does not present this window. Check the widget's
         // own visibility property rather than effective ancestor visibility.
@@ -1218,8 +1254,26 @@ mod ui_tests {
         let reopened=ui.comparison_dialog().unwrap();
         assert_eq!(reopened.counter.text().as_str(),"2 von 2");
         reopened.window.close();
-        ui.compare.set_active(true);
+        // Each original view uses the same geometry, but selecting one
+        // never changes which high-resolution image is saved.
+        assert_eq!(ui.compare.active_id().as_deref(),Some("corrected"));
+        for (id,expected) in [("1",0x00505a64u32),("2",0x0078828c),("3",0x0096a0aa)]{
+            assert!(ui.compare.set_active_id(Some(id)));
+            let mut target=cairo::ImageSurface::create(cairo::Format::Rgb24,200,200).unwrap();
+            let cr=cairo::Context::new(&target).unwrap();ui.draw(&cr,200,200);drop(cr);
+            let offset=100*target.stride() as usize+100*4;let data=target.data().unwrap();
+            assert_eq!(u32::from_ne_bytes(data[offset..offset+4].try_into().unwrap()) & 0x00ffffff,expected);
+            assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
+        }
+        let dialog=ui.comparison_dialog().unwrap();
+        assert_eq!(dialog.counter.text().as_str(),"2 von 2");
+        dialog.toggle.emit_by_name::<()>("clicked",&[]);
+        assert_eq!(dialog.toggle.label().as_deref(),Some("Korrektur aktivieren"));
+        assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(23,24).0,[80,90,100]);
         assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(16,16).0,[11,22,33]);
+        dialog.toggle.emit_by_name::<()>("clicked",&[]);
+        assert_eq!(ui.view.borrow().image.as_ref().unwrap().get_pixel(23,24).0,[44,55,66]);
+        dialog.window.close();
         ui.window.close();
     }
 }

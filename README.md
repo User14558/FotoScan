@@ -4,14 +4,14 @@
 
 FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner unter Linux. Die Anwendung wird in Rust mit GTK4 entwickelt; der Canon CanoScan LiDE 400 ist das erste Zielgerät.
 
-**Entwicklungsstand: v0.1.20**
+**Entwicklungsstand: v0.1.21**
 
 ## Bedienung
 
 1. Scanner auswählen, Foto möglichst weit oben auflegen und den Deckel schließen. Scanauflösung (z. B. 600 oder 1200 dpi) und Scanmodus auswählen.
 2. **Scannen** anklicken. Die Vorschau baut sich aus den bereits übertragenen Bildzeilen auf. FotoScan erkennt automatisch genau ein Foto: das mit der obersten Ecke, bei gleicher Höhe das linke.
 3. Sobald die vollständige Fotogrenze zuverlässig erkannt wurde und mindestens 10 mm dahinter erfasst sind, wird der laufende Scan automatisch beendet. Nur vollständige, tatsächlich übertragene Bildzeilen werden verwendet. Die Erkennung wird am Originalscan nochmals überprüft. Bei unsicherer Entscheidung wird die vollständige Scannerfläche verwendet bzw. erneut gescannt. SANE-Backends, die ihre Daten erst am Ende liefern, können nicht vorzeitig beendet werden. Der 10-mm-Abstand ist kein Rand im exportierten Bild.
-4. Nach dem Scan zeigt die Vorschau ausschließlich das geradegerichtete Foto. **Neigung** kann in 0,01°-Schritten nachgestellt werden; **Drehung** ermöglicht 0°, 90°, 180° und 270° im Uhrzeigersinn und beginnt bei jedem neuen Foto mit 0°. Die Vorschau übernimmt Neigung, Drehung und Rand sofort. Manuelles Zeichnen von Fotobereichen, Öffnen fremder Bilder und manuelle Scanbereichsauswahl sind nicht mehr erforderlich.
+4. Nach dem Scan zeigt die Vorschau ausschließlich das geradegerichtete Foto. Die Neigung wird ausschließlich automatisch ermittelt; **Drehung** ermöglicht 0°, 90°, 180° und 270° im Uhrzeigersinn und beginnt bei jedem neuen Foto mit 0°. Die Vorschau übernimmt Drehung und Rand sofort. Manuelles Zeichnen von Fotobereichen, Öffnen fremder Bilder und manuelle Scanbereichsauswahl sind nicht mehr erforderlich.
 5. Zielordner, Dateiformat, Speicherauflösung, JPEG-Qualität, Dateipräfix und Aufnahmedatum wählen. **Foto speichern** legt genau eine Datei an. Für das nächste Foto erneut scannen.
 
 ## Bildqualität und Ausgabe
@@ -26,8 +26,8 @@ FotoScan digitalisiert Papierfotos auf einem SANE-kompatiblen Flachbettscanner u
 
 - Der Einzelscan ist standardmäßig aktiv. Für den Dreifachscan dasselbe Foto dreimal bei unveränderter Auflösung auf demselben Scanner scannen. Zwischen den Scans das Foto um ca. 5–10 mm versetzen oder drehen, sodass Staub auf dem Scannerglas nicht an derselben Stelle des Bildmotivs liegt. Das Foto muss jeweils vollständig sichtbar sein. Weitere Fotos am besten entfernen.
 - Die automatisch beendeten Teilscans dürfen unterschiedlich hoch sein. Der erste Scan dient als Referenz. Die Folgescans werden nach ihrem Bildinhalt zugeordnet und subpixelgenau affine ausgerichtet; kleine lokale Farbverschiebungen werden als konstante Kanaloffsets ausgeglichen. Nicht ausreichend sicher zugeordnete, ausgerichtete oder verschobene Fotos können erneut gescannt werden. Bis zum Abschluss ist der Export gesperrt; Abbrechen zwischen Scans lässt den ersten Scan verfügbar.
-- Nur kompakte, von übereinstimmenden Bildinformationen umgebene Ausreißer (bis ca. 0,8 mm) werden ersetzt, wenn beide Folgescans an derselben Stelle übereinstimmen und vom ersten deutlich abweichen. Die übrigen Originalpixel bleiben unverändert. Fest haftender Staub und bleibende Beschädigungen sind damit nicht entfernbar.
-- Die Vorschau lässt sich zwischen Original und korrigiertem Bild umschalten. **Korrekturdetail** zeigt die korrigierten Stellen vergrößert mit Vorher/Nachher-Vergleich. Zurück/Weiter oder die Pfeiltasten blättern; die letzte Position bleibt beim erneuten Öffnen erhalten. Exportiert wird das korrigierte Bild.
+- Nur kompakte, von übereinstimmenden Bildinformationen umgebene Ausreißer (bis ca. 0,8 mm) werden korrigiert, wenn beide Folgescans übereinstimmen. Lokale subpixelgenaue Ausrichtung und Farbkorrektur der Umgebung, Schutz echter Motivkanten, sanfte Übergänge in einem schmalen Saum und eine abschließende Prüfung der Farbgradienten reduzieren Fehlkorrekturen. Im Zweifel bleibt das Original unverändert. Fest haftender Staub und bleibende Beschädigungen sind damit nicht entfernbar.
+- Nach Abschluss stehen **Scan 1**, **Scan 2**, **Scan 3** und **Verbessertes Bild** zur Ansicht bereit. Die Vorschauen verwenden die Koordinaten des ersten Scans, Drehung und zusätzlicher Rand gelten gemeinsam. **Korrekturdetail** zeigt jede Korrektur vergrößert im Vorher/Nachher-Vergleich. Zurück/Weiter oder die Pfeiltasten blättern; die letzte Position bleibt beim erneuten Öffnen erhalten. Jede Korrektur kann einzeln deaktiviert bzw. wieder aktiviert werden. Exportiert wird stets das verbesserte Bild mit den noch aktiven Korrekturen, auch wenn gerade ein Originalscan angezeigt wird.
 - Zum Einstieg 1200 dpi und Speicherung in 600 dpi wählen. Die drei Scans werden während der Berechnung im Speicher gehalten. Die Funktion ist auf höchstens 160 Mio. Pixel je Scan begrenzt; der zusätzliche Arbeitsspeicherbedarf kann rund 2 GB betragen. Bei knappen Ressourcen das Foto weiter oben auflegen oder 600 dpi verwenden. Die Funktion muss an realen Fotos überprüft werden.
 
 ## Scanner
@@ -47,11 +47,11 @@ Der zweite Befehl sollte den angeschlossenen Scanner anzeigen. Falls er fehlt: U
 
 Unter Ubuntu/Debian: `sudo apt install sane-utils libgtk-4-1`.
 
-Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.20-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
+Die [GitHub Actions](https://github.com/User14558/FotoScan/actions) erstellen ein ausführbares Linux-x64-Programm. Nach einem erfolgreichen Build die Datei `FotoScan-v0.1.21-Linux-x64.tar.gz` direkt unter **Artifacts** herunterladen, einmal entpacken und starten:
 
 ```bash
-tar -xzf FotoScan-v0.1.20-Linux-x64.tar.gz
-cd FotoScan-v0.1.20-Linux-x64
+tar -xzf FotoScan-v0.1.21-Linux-x64.tar.gz
+cd FotoScan-v0.1.21-Linux-x64
 ./FotoScan
 ```
 

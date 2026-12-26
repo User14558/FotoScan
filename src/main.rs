@@ -293,10 +293,7 @@ impl Ui {
         row(&sidebar,"Scanauflösung",&resolution);
         let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
         scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
-        let scan_row=gtk::Box::new(gtk::Orientation::Horizontal,4);
-        scan_mode.set_hexpand(true);
-        scan_row.append(&label("Scanmodus"));scan_row.append(&scan_mode);
-        scan_row.append(&scan);scan_row.append(&cancel_button);sidebar.append(&scan_row);
+        row(&sidebar,"Scanmodus",&scan_mode);
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
         let rotation=combo(&[("0","0°"),("1","90°"),("2","180°"),("3","270°")],"0");
         rotation.set_tooltip_text(Some("Absolute Drehung des Fotos im Uhrzeigersinn"));
@@ -308,8 +305,10 @@ impl Ui {
         trim.set_width_chars(6);trim.set_value(trim_mm);trim.set_hexpand(true);style_spin_buttons(&trim);
         trim.set_tooltip_text(Some("0 mm: 0,5 mm Beschnitt je Kante. 0,5 mm: erkannte Grenze. Größere Werte fügen vorhandenen Scanrand hinzu."));
         trim_row.append(&trim_label);trim_row.append(&trim);sidebar.append(&trim_row);
-        sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let heading=label("Ausgabe");heading.add_css_class("title-3");sidebar.append(&heading);
+        let scan_actions=gtk::Box::new(gtk::Orientation::Horizontal,6);
+        scan_actions.set_homogeneous(true);
+        scan_actions.append(&scan);scan_actions.append(&cancel_button);sidebar.append(&scan_actions);
+        let heading=label("Ausgabe");heading.add_css_class("title-3");heading.set_margin_top(12);sidebar.append(&heading);
         let folder_box=gtk::Box::new(gtk::Orientation::Horizontal,5);
         let folder=gtk::Entry::new();folder.set_text(&cfg.directory);folder.set_hexpand(true);folder.set_width_chars(10);
         let browse=button("…");browse.set_tooltip_text(Some("Zielordner auswählen"));
@@ -331,13 +330,12 @@ impl Ui {
         date.set_tooltip_text(Some(DATE_HELP));
         row(&sidebar,"Aufnahmedatum",&date);
         let export_button=button("Foto speichern");export_button.add_css_class("suggested-action");
-        margin(&export_button,6);
-        // Keep the save button outside the scrollable settings.
+        sidebar.append(&export_button);
+        // The save action stays immediately below the date, within the
+        // scrollable settings so the entire output group stays together.
         let scroll=gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
             .min_content_width(330).propagate_natural_width(true).vexpand(true).child(&sidebar).build();
-        let right=gtk::Box::new(gtk::Orientation::Vertical,0);
-        right.append(&scroll);right.append(&export_button);
-        paned.set_end_child(Some(&right));paned.set_resize_end_child(false);paned.set_shrink_end_child(false);
+        paned.set_end_child(Some(&scroll));paned.set_resize_end_child(false);paned.set_shrink_end_child(false);
         paned.set_position(730);root.append(&paned);
         let status=label("Bereit");status.set_wrap(true);status.set_selectable(true);
         let progress=gtk::ProgressBar::new();progress.set_show_text(true);
@@ -1075,7 +1073,7 @@ mod ui_tests {
         let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
         // Scanner selection stays at the top. The scan heading, scan DPI
-        // and mode/action row are the first three widgets in the sidebar.
+        // and mode row are followed by crop controls and scan actions.
         let first_row=ui.device.parent().unwrap();
         let scan_row=ui.scan_mode.parent().unwrap();
         assert_eq!(ui.refresh.parent().unwrap(),first_row);
@@ -1087,10 +1085,14 @@ mod ui_tests {
         assert_eq!(heading.next_sibling().unwrap(),resolution_row);
         assert_eq!(resolution_row.parent().unwrap(),sidebar);
         assert_eq!(resolution_row.next_sibling().unwrap(),scan_row);
-        assert_eq!(ui.scan.parent().unwrap(),scan_row);
-        assert_eq!(ui.cancel_button.parent().unwrap(),scan_row);
-        assert_eq!(ui.scan_mode.next_sibling().unwrap(),ui.scan.clone().upcast::<gtk::Widget>());
+        let scan_actions=ui.scan.parent().unwrap();
+        assert_eq!(ui.cancel_button.parent().unwrap(),scan_actions);
+        assert_eq!(scan_actions.parent().unwrap(),sidebar);
+        assert_eq!(ui.trim.parent().unwrap().next_sibling().unwrap(),scan_actions);
         assert_eq!(ui.scan.next_sibling().unwrap(),ui.cancel_button.clone().upcast::<gtk::Widget>());
+        let output_heading=scan_actions.next_sibling().unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(output_heading.text().as_str(),"Ausgabe");
+        assert!(output_heading.margin_top()>=10);
         ui.controls();
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());
@@ -1196,9 +1198,10 @@ mod ui_tests {
         assert!(!ui.storage_resolution.is_sensitive());
         ui.format.set_active_id(Some("png"));ui.controls();
         assert!(!ui.quality_row.is_visible());
-        // The footer is a sibling of the scroll area, so it remains accessible.
-        let footer_parent=ui.export_button.parent().unwrap();
-        assert!(footer_parent.downcast::<gtk::Box>().is_ok());
+        // The save button is now directly below the date, in the same section.
+        let date_row=ui.date.parent().unwrap();
+        assert_eq!(ui.export_button.parent().unwrap(),date_row.parent().unwrap());
+        assert_eq!(date_row.next_sibling().unwrap(),ui.export_button.clone().upcast::<gtk::Widget>());
         // A recognized scanner with a valid cache must be immediately usable.
         // Its identifier is deliberately fictional: probing it would fail.
         let device=scanner::Device{id:"fake:cached-scanner".into(),make:"Example".into(),model:"Cached".into()};

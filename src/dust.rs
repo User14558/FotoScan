@@ -331,7 +331,7 @@ fn aligned(img:&RgbImage,m:&Match,u:f32,v:f32)->Option<[f32;3]>{
         let (sin,cos)=r.angle.sin_cos();
         // Pre-filter large scans for the screen rather than sampling high
         // frequency sensor noise. This does not modify the source scans.
-        let small=image::imageops::resize(&target.image,(target.image.width() as f32*scale).round().max(1.) as u32,
+        let small=image::imageops::resize(target.image.as_ref(),(target.image.width() as f32*scale).round().max(1.) as u32,
             (target.image.height() as f32*scale).round().max(1.) as u32,FilterType::Triangle);
         let sx=small.width() as f32/target.image.width() as f32;
         let sy=small.height() as f32/target.image.height() as f32;

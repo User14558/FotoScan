@@ -262,7 +262,12 @@ impl Ui {
         let scan=button("Scannen");scan.add_css_class("suggested-action");
         let cancel_button=button("Abbrechen");
         top.append(&label("Scanner"));top.append(&device);top.append(&refresh);top.append(&label("Scanauflösung"));top.append(&resolution);
-        top.append(&scan);top.append(&cancel_button);root.append(&top);
+        root.append(&top);
+        let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
+        scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
+        let scan_row=gtk::Box::new(gtk::Orientation::Horizontal,8);
+        scan_row.append(&label("Scanmodus"));scan_row.append(&scan_mode);
+        scan_row.append(&scan);scan_row.append(&cancel_button);root.append(&scan_row);
 
         let paned=gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_vexpand(true);paned.set_wide_handle(true);
@@ -283,9 +288,6 @@ impl Ui {
         left.append(&caption_row);
         paned.set_start_child(Some(&left));paned.set_resize_start_child(true);
         let sidebar=gtk::Box::new(gtk::Orientation::Vertical,5);margin(&sidebar,6);
-        let scan_mode=combo(&[("single","Einzelscan"),("triple","Dreifachscan")],"single");
-        scan_mode.set_tooltip_text(Some("Experimentelle Staubentfernung: Drei Scans desselben Fotos bei jeweils veränderter Position. Hoher Speicherbedarf; 1200 dpi empfohlen."));
-        row(&sidebar,"Scanmodus",&scan_mode);
         let count=label("Kein Foto erkannt");count.add_css_class("title-3");sidebar.append(&count);
         let turns=gtk::Box::new(gtk::Orientation::Horizontal,4);
         let rotation=combo(&[("0","0°"),("1","90°"),("2","180°"),("3","270°")],"0");
@@ -1061,6 +1063,17 @@ mod ui_tests {
         app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let cfg=Settings{dpi:1200,output_dpi:600,date:"06.05.2001".into(),..Settings::default()};
         let (ui,_rx)=Ui::with_settings(&app,cfg,ScannerCache::default());
+        // Scanner, search and resolution stay in the top row; mode and
+        // scan actions are grouped in a separate second row above the preview.
+        let first_row=ui.device.parent().unwrap();
+        let second_row=ui.scan_mode.parent().unwrap();
+        assert_eq!(ui.refresh.parent().unwrap(),first_row);
+        assert_eq!(ui.resolution.parent().unwrap(),first_row);
+        assert_eq!(first_row.next_sibling().unwrap(),second_row);
+        assert_eq!(ui.scan.parent().unwrap(),second_row);
+        assert_eq!(ui.cancel_button.parent().unwrap(),second_row);
+        assert_eq!(ui.scan_mode.next_sibling().unwrap(),ui.scan.clone().upcast::<gtk::Widget>());
+        assert_eq!(ui.scan.next_sibling().unwrap(),ui.cancel_button.clone().upcast::<gtk::Widget>());
         ui.controls();
         assert_eq!(ui.scan_dpi(),None);
         assert!(!ui.scan.is_sensitive());

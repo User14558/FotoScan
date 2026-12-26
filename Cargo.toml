@@ -1,6 +1,6 @@
 [package]
 name = "fotoscan"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 description = "Papierfotos unter Linux scannen und digitalisieren"
 
